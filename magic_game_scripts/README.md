@@ -5,6 +5,10 @@ from the main README, including Playwright's Chromium browser for the deck
 scanner. The tools access external websites and can take time to populate their
 caches; review prices and availability before making purchasing decisions.
 
+## Workflow
+
+![MTG tools workflow](docs/workflow.svg)
+
 ## Commander deck scanner
 
 Create `magic_game_scripts\mtg_scanner_cache\mtg_scanner_config.yaml` with
