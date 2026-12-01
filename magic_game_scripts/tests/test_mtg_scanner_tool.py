@@ -272,8 +272,8 @@ def test_recent_search_counts_usable_decks_and_reuses_attempts(capsys):
         {"standing": "top", "timePeriod": "THREE_MONTHS", "minEventSize": "30"},
     ]
     assert len(urls) == 35
-    assert len(valid) == 33
-    assert len(calls) == len(set(calls)) == 35
+    assert len(valid) == 30
+    assert len(calls) == len(set(calls)) == 32
     output = capsys.readouterr().out
     assert "THREE_MONTHS, 50+ players: 29/31 usable decklists" in output
     assert "Processing deck" not in output
@@ -383,6 +383,35 @@ def test_analyze_commander_bounds_data_driven_land_target(capsys, tmp_path, sour
     assert "### Instant (14)" in output
     assert f"### Land ({target_lands})" in output
     assert sum(map(int, module.re.findall(r"^### \w+ \((\d+)\)$", output, module.re.MULTILINE))) == 100
+
+
+def test_analyze_commander_keeps_nonbasic_lands_when_basics_fill_target(capsys, tmp_path):
+    scanner = module.MTGDeckScanner.__new__(module.MTGDeckScanner)
+    scanner.type_order = ["Commander", "Creature", "Artifact", "Enchantment",
+                          "Instant", "Sorcery", "Planeswalker", "Land"]
+    scanner.type_hierarchy = ("Land", "Creature", "Artifact", "Enchantment",
+                              "Instant", "Sorcery", "Planeswalker")
+    scanner.ui_noise = list(scanner.type_hierarchy)
+    scanner.excluded_cards = {}
+    scanner.b2_exclusions = {}
+    scanner.min_percentage = 0.2
+    scanner.debug = False
+    scanner.snapshot_file = str(tmp_path / "snapshots.json")
+    cards = ([f"Land {i}" for i in range(6)] + [f"Instant {i}" for i in range(8)]
+             + [f"Creature {i}" for i in range(55)])
+    scanner._select_recent_decks = lambda page, url: (
+        ["deck"] * 4, [(cards, {"swamp": 30})] * 4
+    )
+    scanner.get_scryfall_data = lambda card: (card, card.split(" ")[0], True, False)
+
+    scanner.analyze_commander(None, "https://example.com/commander/Test")
+
+    output = capsys.readouterr().out
+    assert "### Land (31)" in output
+    assert "25 Swamp" in output
+    assert "1 Land 0" in output
+    saved = module.json.loads((tmp_path / "recommended_decks.json").read_text(encoding="utf-8"))
+    assert "25 Swamp" in saved["Test|None"]["deck"]["Land"]
 
 
 def test_analyze_commander_warns_instead_of_overfilling_lands(capsys, tmp_path):

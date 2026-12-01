@@ -16,7 +16,7 @@ Repo: `git@github.com:JaminShanti/python.git` (branch: `master`)
 
 ## Recent Updates
 
-* Added `magic_game_scripts\review_mighty_meeply.py`, a Mighty Meeple inventory scanner that imports decklists, caches product data, and builds cart links for viable singles.
+* Added `magic_game_scripts\review_mighty_meeple.py`, a Mighty Meeple inventory scanner that imports decklists, caches product data, and builds cart links for viable singles.
 * Improved `magic_game_scripts\mtg_scanner_tool.py` with stricter filtering for basic lands, decklist noise, and bracketed card names.
 * Refreshed the repo layout and documentation so the MTG market tools and automation scripts are easier to discover and use.
 * Improved music-part OCR to retry sparse pages and recognize Vocal/Voce labels from the instrument configuration.
