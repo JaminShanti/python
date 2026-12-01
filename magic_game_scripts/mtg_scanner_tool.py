@@ -13,8 +13,10 @@ import yaml
 from playwright.sync_api import sync_playwright
 
 if __package__:
+    from .mtg_deck_changes import build_changes, write_needed_cards
     from .mtg_deck_scraper import TopDeckDeckScraper
 else:
+    from mtg_deck_changes import build_changes, write_needed_cards
     from mtg_deck_scraper import TopDeckDeckScraper
 
 
@@ -41,6 +43,7 @@ class MTGDeckScanner:
         self.deck_cache_file = os.path.join(self.cache_dir, "topdeck_deck_data.pkl")
         self.excluded_file = os.path.join(self.cache_dir, "excluded_cards.txt")
         self.snapshot_file = os.path.join(self.cache_dir, "decklist_snapshots.json")
+        self.needed_cards_file = os.path.join(self.cache_dir, "needed_cards.txt")
 
         self.type_order = [
             "Commander", "Creature", "Artifact", "Enchantment",
@@ -274,6 +277,46 @@ class MTGDeckScanner:
             return None
         return sorted((name, cat) for name, cat in current.items() if name not in set(previous))
 
+    def _save_recommended_deck(self, commander_name, bracket, deck_list):
+        """Persist the full recommended list (with counts) for other scripts to read."""
+        path = os.path.join(os.path.dirname(self.snapshot_file), "recommended_decks.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                decks = json.load(f)
+        except (OSError, ValueError):
+            decks = {}
+        decks[f"{commander_name}|{bracket}"] = {
+            "commander": commander_name,
+            "bracket": bracket,
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "deck": {category: entries for category, entries in deck_list.items() if entries},
+        }
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(decks, f, indent=2, ensure_ascii=False)
+        except OSError as e:
+            print(f"   -> Warning: Failed to save recommended deck: {e}")
+
+    def _refresh_needed_cards(self):
+        """Rebuild the shared needed-cards file from cards missing in the Moxfield cache.
+
+        The dip detector and Mighty Meeple scanner both read this file.
+        """
+        base_dir = os.path.dirname(self.cache_dir)
+        decks_dir = os.path.join(base_dir, "moxfield_cache", "decks")
+        recommended_file = os.path.join(self.cache_dir, "recommended_decks.json")
+        if not os.path.isdir(decks_dir) or not os.path.exists(recommended_file):
+            return
+        try:
+            changes = build_changes(recommended_file, decks_dir)
+            needed = write_needed_cards(changes, self.needed_cards_file)
+            with open(os.path.join(self.cache_dir, "deck_changes.json"), "w", encoding="utf-8") as f:
+                json.dump(changes, f, indent=2, ensure_ascii=False)
+            print(f"\n{len(needed)} recommended cards are missing from your Moxfield decks; "
+                  f"run mtg_deck_changes.py for per-deck adds and cuts.")
+        except (OSError, ValueError, KeyError) as e:
+            print(f"   -> Warning: Failed to update needed cards file: {e}")
+
     def auto_scroll_to_bottom(self, page, max_scrolls=30):
         last_height = page.evaluate("document.body.scrollHeight")
         for _ in range(max_scrolls):
@@ -408,10 +451,14 @@ class MTGDeckScanner:
             for i, url in enumerate(urls, 1):
                 self._debug(f"   -> [DEBUG] Processing deck {i}/{len(urls)}.")
                 if url not in attempted:
+                    if i % 10 == 0:
+                        print(f"      ...scraping deck {i}/{len(urls)}", flush=True)
                     attempted[url] = self.deck_scraper.scrape_deck_data(page, url)
                 cards, basics = attempted[url]
                 if cards or sum(basics.values()):
                     valid.append((cards, basics))
+                if len(valid) >= 30:
+                    break
             print(f"   -> {time_period}, {min_size}+ players: {len(valid)}/{len(urls)} usable decklists.")
             if len(valid) >= 30:
                 break
@@ -513,12 +560,16 @@ class MTGDeckScanner:
             for f_card in failed_lookups:
                 self._debug(f"      * {f_card}")
 
+        deck_nonbasic_counts = [
+            sum(card in nonbasic_land_cards for card in cards)
+            for cards in deck_card_lists
+        ]
         deck_land_counts = [
-            sum(basic_counts.values())
-            + sum(card in nonbasic_land_cards for card in cards)
-            for cards, basic_counts in zip(deck_card_lists, deck_basic_counts)
+            sum(basic_counts.values()) + nonbasic
+            for basic_counts, nonbasic in zip(deck_basic_counts, deck_nonbasic_counts)
         ]
         median_lands = round(median(deck_land_counts))
+        median_nonbasics = round(median(deck_nonbasic_counts))
         # A bounded median is a pragmatic compromise, not a proven mana-base model.
         # Revisit with bracket-appropriate mana sources and modal land/spell usage.
         target_total_lands = max(27, min(31, median_lands))
@@ -543,6 +594,25 @@ class MTGDeckScanner:
             avg = round(total / valid_deck_count)
             if avg > 0:
                 avg_fetchable[land_type] = avg
+
+        # Averaged basics can fill every land slot (e.g. 32 Swamps in a 31-land target),
+        # so reserve the typical non-basic count and scale the basics down to fit.
+        basic_budget = max(0, target_total_lands - median_nonbasics)
+        if total_avg_basics > basic_budget:
+            scale = basic_budget / total_avg_basics
+            avg_basics = {land: int(n * scale) for land, n in avg_basics.items()}
+            leftover = basic_budget - sum(avg_basics.values())
+            for land in sorted(avg_basics, key=lambda k: total_basics[k.lower()], reverse=True):
+                if leftover <= 0:
+                    break
+                avg_basics[land] += 1
+                leftover -= 1
+            avg_basics = {land: n for land, n in avg_basics.items() if n > 0}
+            total_avg_basics = sum(avg_basics.values())
+            avg_fetchable = {
+                land: min(n, avg_basics.get(land, 0)) for land, n in avg_fetchable.items()
+            }
+            avg_fetchable = {land: n for land, n in avg_fetchable.items() if n > 0}
 
         print(f"Targeting Average Fetchable Subtypes: {avg_fetchable}")
 
@@ -932,6 +1002,7 @@ class MTGDeckScanner:
 
         print(f"\n\n### {commander_name} Meta Optimized Decklist")
         new_cards = self._find_new_cards(f"{commander_name}|{bracket}", deck_list)
+        self._save_recommended_deck(commander_name, bracket, deck_list)
         if new_cards:
             print(f"\n### New Since Last Run ({len(new_cards)})")
             for name, category in new_cards:
@@ -959,6 +1030,7 @@ class MTGDeckScanner:
 
             browser.close()
 
+        self._refresh_needed_cards()
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Analyze Commander decklists.")

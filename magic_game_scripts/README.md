@@ -47,6 +47,26 @@ run saves the final list per commander and bracket in
 the previous run (nothing is shown on the first run). The companion
 `mtg_deck_scraper.py` is used by the scanner and is not a standalone CLI.
 
+## Deck changes (scanner vs. Moxfield)
+
+```powershell
+python .\magic_game_scripts\mtg_deck_changes.py
+python .\magic_game_scripts\mtg_deck_changes.py --deck magda
+```
+
+Each scanner run saves the full recommended lists (with counts) to
+`mtg_scanner_cache\recommended_decks.json`. This tool compares them with the
+cached Moxfield decks and prints the cards to add, cards to cut, and basic-land
+count changes per deck. It also writes `mtg_scanner_cache\deck_changes.json` and
+rewrites `mtg_scanner_cache\needed_cards.txt` with only the recommended cards
+missing from your Moxfield decks; the dip detector and Mighty Meeple scanner
+read that file. The scanner refreshes both files at the end of each run.
+
+Moxfield is edited by hand: scan, review the changes, edit the decks on
+Moxfield, run `moxfield_deck_downloader.py`, then run this tool again. Applied
+swaps drop out of the lists and the needed-cards file shrinks. Decks are matched
+to recommendations by the commander on the first line of the cached list.
+
 ## Moxfield deck downloader
 
 List your decks in `magic_game_scripts\moxfield_cache\moxfield_decks.yaml`
@@ -67,7 +87,7 @@ python .\magic_game_scripts\moxfield_deck_downloader.py --maybeboard
 Each deck is saved as a plain decklist in `moxfield_cache\decks\<name>.txt`
 (commander first) in Moxfield's export format, keeping the printing and finish:
 `1 Command Tower (SLD) 7030 *F*` (`*F*` foil, `*E*` etched, no marker for
-non-foil). `review_mighty_meeply.py` can import these files; it currently reads
+non-foil). `review_mighty_meeple.py` can import these files; it currently reads
 only the card name. The script calls
 Moxfield's JSON API with a browser User-Agent; no browser is needed.
 
@@ -78,6 +98,10 @@ python .\magic_game_scripts\mtg_dip_detector.py
 ```
 
 The detector downloads MTGJSON data and checks staples and historical prices.
+Cards in `mtg_scanner_cache\needed_cards.txt` (the recommended cards missing
+from your Moxfield decks) get relaxed thresholds and a `NEEDED` source; the
+report's `For Deck` column names the decks that want each one, using
+`deck_changes.json`.
 It stores data in `mtg_cache` and writes reports and TCGplayer import lists to
 `mtg_dip_output`, both relative to this directory regardless of the current
 working directory. It can use substantial disk space and network bandwidth.
@@ -85,13 +109,17 @@ working directory. It can use substantial disk space and network bandwidth.
 ## Mighty Meeple inventory
 
 ```powershell
-python .\magic_game_scripts\review_mighty_meeply.py "C:\Decks\my_deck.txt"
+python .\magic_game_scripts\review_mighty_meeple.py "C:\Decks\my_deck.txt"
 ```
 
-Replace the example with a text decklist path, or run without an argument after
-adding targets to `meeple_cache\meeple_config.yaml`. The script creates an empty
-configuration on first run. Imported names are added as targets with a default
-maximum price; the interactive review produces cart links for selected matches.
+Replace the example with a text decklist path. Run without an argument to shop
+for the cards in `mtg_scanner_cache\needed_cards.txt` only; the review shows
+which decks need each card, and your Moxfield printings are listed for
+comparison. Add `--all-decks` to also target every card in your cached Moxfield
+decks. You can also add targets to `meeple_cache\meeple_config.yaml`. The script
+creates an empty configuration on first run. Imported names are added as targets
+with a default maximum price; the interactive review produces cart links for
+selected matches.
 Inventory and review state are stored in `meeple_cache`.
 
 The cache directories and newly generated output are Git-ignored; back them up

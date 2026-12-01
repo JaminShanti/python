@@ -32,6 +32,7 @@ class MTGDipDetector:
         self.high_window, self.min_dip = high_window, min_dip
         self.min_drop, self.min_set_age = min_drop, min_set_age
         self.min_historical_high = min_historical_high
+        self.needed_cards_file = os.path.join(base_dir, 'mtg_scanner_cache', 'needed_cards.txt')
         self.session = requests.Session()
         self.session.headers.update(
             {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
@@ -190,8 +191,36 @@ class MTGDipDetector:
         plt.close(fig)
         logger.info(f"Report saved: {png_f}")
 
+    def _get_needed_cards(self):
+        path = Path(self.needed_cards_file)
+        if not path.exists():
+            return set()
+        names = set()
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                names.add(re.sub(r"^\d+x?\s+", "", line).split(" // ")[0].strip().lower())
+        return names
+
+    def _get_needed_decks(self):
+        """Map needed card names to the decks that want them, from the scanner's change report."""
+        path = Path(self.needed_cards_file).with_name("deck_changes.json")
+        decks = {}
+        try:
+            changes = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return decks
+        for commander, change in changes.items():
+            for name in change.get("add", []):
+                decks.setdefault(name.split(" // ")[0].strip().lower(), []).append(commander.split(",")[0])
+        return decks
+
     def get_market_dips(self):
         t16, rec = self._get_staples()
+        needed = self._get_needed_cards()
+        needed_decks = self._get_needed_decks()
+        if needed:
+            logger.info(f"Watching {len(needed)} needed cards from the scanner with relaxed thresholds.")
 
         ids = self._get_json("https://mtgjson.com/api/v5/AllIdentifiers.json", "AllIdentifiers")
         prices = self._get_json("https://mtgjson.com/api/v5/AllPrices.json", "AllPrices")
@@ -217,6 +246,9 @@ class MTGDipDetector:
 
         results = []
         for name, printings in tqdm(n_to_p.items(), desc="Analyzing Global Dips"):
+            is_needed = name.split(" // ")[0] in needed
+            min_dip = min(self.min_dip, 15.0) if is_needed else self.min_dip
+            min_drop = min(self.min_drop, 0.25) if is_needed else self.min_drop
             proc = []
             for p in printings:
                 try:
@@ -231,7 +263,7 @@ class MTGDipDetector:
                     if high > med * 1.8: high = med * 1.15
                     if curr < 1.00 and high > 5.00: continue
                     if curr < 5.00 and high > 25.00: continue
-                    if high < self.min_historical_high: continue
+                    if high < (0.5 if is_needed else self.min_historical_high): continue
 
                     rel = rel_dates.get(p['set'], "2000-01-01")
                     stable = (now_dt - datetime.strptime(rel, "%Y-%m-%d")).days >= self.min_set_age
@@ -260,16 +292,18 @@ class MTGDipDetector:
                 analysis, h_ref, r_set = None, 0, ""
 
                 if not p['stable']:
-                    if p['curr'] <= st_ref['high'] * (1 - self.min_dip / 100):
+                    if p['curr'] <= st_ref['high'] * (1 - min_dip / 100):
                         analysis, h_ref, r_set = "Reprint", st_ref['high'], st_ref['set']
-                elif p['curr'] <= p['high'] * (1 - self.min_dip / 100):
+                elif p['curr'] <= p['high'] * (1 - min_dip / 100):
                     analysis, h_ref, r_set = "Market Drop", p['high'], p['set']
 
-                if analysis and (h_ref - p['curr']) >= self.min_drop:
-                    src = "edhtop16" if name in t16 else ("edhrec" if name in rec else "Global")
+                if analysis and (h_ref - p['curr']) >= min_drop:
+                    src = "NEEDED" if is_needed else (
+                        "edhtop16" if name in t16 else ("edhrec" if name in rec else "Global"))
                     results.append({
                         "Card Name": p['name'], "Set": p['set'], "Analysis": analysis,
-                        "Source": src, "Price": p['curr'], "High Ref": h_ref,
+                        "Source": src, "For Deck": ", ".join(needed_decks.get(name.split(" // ")[0], [])),
+                        "Price": p['curr'], "High Ref": h_ref,
                         "Ref Set": "" if r_set == p['set'] else r_set,
                         "Dip %": round(((h_ref - p['curr']) / h_ref * 100), 2)
                     })

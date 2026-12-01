@@ -21,6 +21,34 @@ class MTGMightyMeepleScanner:
 
         self.config = self._load_config()
         self.targets = self.config.get("targets", [])
+        self.deck_printings = defaultdict(list)
+        self.needed_decks = defaultdict(list)
+        self.only_names = None
+
+    def import_moxfield_decks(self, add_targets=True):
+        decks_dir = Path(__file__).parent / "moxfield_cache" / "decks"
+        for txt in sorted(decks_dir.glob("*.txt")):
+            if add_targets:
+                self.import_decklist(txt)
+            sidecar = txt.with_suffix(".json")
+            if sidecar.exists():
+                for card in json.loads(sidecar.read_text(encoding="utf-8")):
+                    self.deck_printings[card["name"].lower()].append({**card, "deck": txt.stem})
+
+    def load_needed_decks(self):
+        """Map each needed card to the decks that want it, from the scanner's change report."""
+        path = Path(__file__).parent / "mtg_scanner_cache" / "deck_changes.json"
+        self.needed_decks = defaultdict(list)
+        if not path.exists():
+            return
+        for commander, change in json.loads(path.read_text(encoding="utf-8")).items():
+            for name in change.get("add", []):
+                self.needed_decks[name.lower()].append(commander.split(",")[0])
+
+    @staticmethod
+    def _printing_label(card):
+        label = f"{card['set_name']} ({card['set']}) #{card['cn']}"
+        return label + {"foil": " foil", "etched": " etched"}.get(card["finish"], "")
 
     def _load_config(self):
         if not self.cfg_path.exists():
@@ -121,6 +149,8 @@ class MTGMightyMeepleScanner:
             price, cond = item["price"], item["condition"].lower()
 
             for t in self.targets:
+                if self.only_names is not None and t["name"].lower() not in self.only_names:
+                    continue
                 for k, v in zip(["excluded_conditions", "excluded_terms", "skip_card", "owned_enough"],
                                 [[], [], False, False]):
                     t.setdefault(k, v)
@@ -143,8 +173,15 @@ class MTGMightyMeepleScanner:
                 t = matches[0][1]
 
                 print(f"\n[{idx}/{len(hits)}] Matches for: {t_name}")
+                if self.needed_decks.get(t_name.lower()):
+                    print(f"  Needed for: {', '.join(self.needed_decks[t_name.lower()])}")
+                owned = self.deck_printings.get(t_name.lower(), [])
+                for card in owned:
+                    print(f"  Your {card['deck']} deck: {self._printing_label(card)}")
                 for i, (item, _) in enumerate(matches, 1):
-                    print(f"  [{i}] {item['name']} ({item['condition']}) - ${item['price']:.2f}")
+                    same = any(f"[{c['set_name']}]".lower() in item["name"].lower() for c in owned)
+                    print(f"  [{i}] {item['name']} ({item['condition']}) - ${item['price']:.2f}"
+                          + ("  <- same set as your deck" if same else ""))
 
                 print("\n  [#] Item number(s) (e.g. '1,3')  [n] Skip all  [q] Quit & save")
                 print("  Rules: [p]rice high  [c]ondition bad  art [w]rong  [s]top asking  [o]wn enough")
@@ -202,7 +239,7 @@ class MTGMightyMeepleScanner:
             print("=" * 60)
             print("\nHow to load cards into the scanner:\n")
             print("  1. Import a Decklist Text File:")
-            print("     python magic_game_scripts\\review_mighty_meeply.py my_deck.txt\n")
+            print("     python magic_game_scripts\\review_mighty_meeple.py my_deck.txt\n")
             print("     Supported formats: Moxfield, Archidekt, TCGplayer,")
             print("     MTG Arena, or any plain list of card names.\n")
             print("  2. Manual Configuration:")
@@ -223,4 +260,13 @@ if __name__ == "__main__":
     scanner = MTGMightyMeepleScanner()
     if len(sys.argv) > 1 and sys.argv[1].endswith('.txt'):
         scanner.import_decklist(sys.argv[1])
+    else:
+        needed = Path(__file__).parent / "mtg_scanner_cache" / "needed_cards.txt"
+        if needed.exists():
+            scanner.import_decklist(needed)
+        scanner.load_needed_decks()
+        if "--all-decks" not in sys.argv:
+            scanner.only_names = set(scanner.needed_decks)
+        # Cards already in a Moxfield deck are only targets when explicitly requested.
+        scanner.import_moxfield_decks(add_targets="--all-decks" in sys.argv)
     scanner.run()

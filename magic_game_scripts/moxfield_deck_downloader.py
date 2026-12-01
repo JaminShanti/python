@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import re
 from pathlib import Path
@@ -71,6 +72,21 @@ class MoxfieldDeckDownloader:
             line += " *E*"
         return line
 
+    def printings(self, deck):
+        result = []
+        for board in self.boards:
+            for e in (deck.get("boards", {}).get(board) or {}).get("cards", {}).values():
+                card = e["card"]
+                result.append({
+                    "name": card["name"],
+                    "set": card.get("set", "").upper(),
+                    "set_name": card.get("set_name", ""),
+                    "cn": card.get("cn", ""),
+                    "finish": e.get("finish", ""),
+                    "quantity": e["quantity"],
+                })
+        return result
+
     def fetch_deck(self, deck_id):
         response = requests.get(API_URL.format(deck_id=deck_id), headers=HEADERS, timeout=30)
         response.raise_for_status()
@@ -91,6 +107,7 @@ class MoxfieldDeckDownloader:
                 continue
             path = self.output_dir / f"{self.slugify(name or deck['name'])}.txt"
             path.write_text(self.format_decklist(deck), encoding="utf-8")
+            path.with_suffix(".json").write_text(json.dumps(self.printings(deck), indent=2), encoding="utf-8")
             count = sum(
                 e["quantity"]
                 for b in self.boards
@@ -99,6 +116,7 @@ class MoxfieldDeckDownloader:
             print(f"Saved {deck['name']} ({count} cards) -> {path}")
             saved.append(path)
         return saved
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Download Moxfield decks listed in moxfield_decks.yaml.")
