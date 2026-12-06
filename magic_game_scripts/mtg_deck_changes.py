@@ -13,6 +13,8 @@ import unicodedata
 from collections import Counter
 from datetime import datetime
 
+import yaml
+
 BASICS = {"plains", "island", "swamp", "mountain", "forest", "wastes"}
 PRINTING_SUFFIX = re.compile(r"\s+\([A-Za-z0-9]+\)\s+\S+(\s+\*[FE]\*)?$")
 
@@ -70,7 +72,19 @@ def recommended_cards(deck):
     return cards
 
 
-def compare(recommended, current):
+def load_keep_cards(path):
+    """Read keep_cards.yaml: `all` applies to every deck, `decks` maps a deck file name to a list."""
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    keep = {"*": {normalize(n) for n in data.get("all") or []}}
+    for deck, names in (data.get("decks") or {}).items():
+        keep[str(deck).lower()] = {normalize(n) for n in names or []}
+    return keep
+
+
+def compare(recommended, current, keep=frozenset()):
     adds, cuts, basics = [], [], []
     for key, (name, count) in recommended.items():
         have = current.get(key, (name, 0))[1]
@@ -80,12 +94,13 @@ def compare(recommended, current):
         elif have == 0:
             adds.append(name)
     for key, (name, _) in current.items():
-        if key not in BASICS and key not in recommended:
+        if key not in BASICS and key not in recommended and key not in keep:
             cuts.append(name)
     return sorted(adds), sorted(cuts), sorted(basics)
 
 
-def build_changes(recommended_file, decks_dir):
+def build_changes(recommended_file, decks_dir, keep_cards=None):
+    keep_cards = keep_cards or {}
     with open(recommended_file, encoding="utf-8") as f:
         scans = json.load(f)
     decks = load_moxfield_decks(decks_dir)
@@ -96,9 +111,10 @@ def build_changes(recommended_file, decks_dir):
         if deck is None:
             changes[entry["commander"]] = {"error": "no matching Moxfield deck in cache"}
             continue
+        keep = keep_cards.get("*", set()) | keep_cards.get(deck["file"].lower(), set())
         adds, cuts, basics = compare(recommended_cards(entry["deck"]), {
             key: value for key, value in deck["cards"].items() if key != commander
-        })
+        }, keep)
         scanned = datetime.fromisoformat(entry["updated"])
         changes[entry["commander"]] = {
             "deck_file": deck["file"],
@@ -147,7 +163,11 @@ def main(argv=None, base_dir=None):
         print(f"No recommendations found at {recommended_file}. Run mtg_scanner_tool.py first.")
         return 1
 
-    changes = build_changes(recommended_file, os.path.join(base_dir, "moxfield_cache", "decks"))
+    changes = build_changes(
+        recommended_file,
+        os.path.join(base_dir, "moxfield_cache", "decks"),
+        load_keep_cards(os.path.join(base_dir, "keep_cards.yaml")),
+    )
     needed = write_needed_cards(changes, os.path.join(scanner_cache, "needed_cards.txt"))
     with open(os.path.join(scanner_cache, "deck_changes.json"), "w", encoding="utf-8") as f:
         json.dump(changes, f, indent=2, ensure_ascii=False)

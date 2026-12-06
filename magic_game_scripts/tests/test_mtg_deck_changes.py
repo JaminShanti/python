@@ -51,3 +51,17 @@ def test_main_rewrites_needed_cards_from_missing_cards(tmp_path, capsys):
     assert needed.read_text(encoding="utf-8") == "1 New Card\n"
     assert (tmp_path / "mtg_scanner_cache" / "deck_changes.json").exists()
     assert "Add (1): New Card" in capsys.readouterr().out
+
+
+def test_keep_cards_are_not_cut(tmp_path):
+    write_fixture(tmp_path)
+    keep_file = tmp_path / "keep_cards.yaml"
+    keep_file.write_text("decks:\n  test:\n    - old card\n", encoding="utf-8")
+
+    changes = module.build_changes(
+        str(tmp_path / "mtg_scanner_cache" / "recommended_decks.json"),
+        str(tmp_path / "moxfield_cache" / "decks"),
+        module.load_keep_cards(str(keep_file)),
+    )["Test Commander"]
+
+    assert changes["cut"] == []

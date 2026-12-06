@@ -399,7 +399,7 @@ class BigBandChartSplitter:
                 detected = "Conductor Score" if detected is None else detected
             suggestions.append({"page": page, "suggested_instrument": detected})
             raw_ocr.append(f"PAGE {page}:\n{text}")
-            self.logger.info("Page %s/%s | OCR suggestion: %s", page, page_count, detected)
+            self.logger.debug("Page %s/%s | OCR suggestion: %s", page, page_count, detected)
         if self._file_hash(file_path) != source_hash:
             raise RuntimeError("Source PDF changed during OCR; no draft was written.")
         suggestions = self._improve_suggestions(suggestions)
@@ -419,8 +419,89 @@ class BigBandChartSplitter:
         if dump:
             with dump_path.open("x", encoding="utf-8") as f:
                 f.write("\n\n".join(raw_ocr))
+        self.logger.info("OCR suggestions: %s", self._compact_ranges(suggested_parts, suggested_exclusions))
         self.logger.info("Review and edit page map: %s", draft_path)
         return draft_path
+
+    @staticmethod
+    def _compact_ranges(parts, exclusions):
+        def ranges(pages):
+            out, start = [], None
+            for i, page in enumerate(pages):
+                if start is None:
+                    start = prev = page
+                elif page == prev + 1:
+                    prev = page
+                else:
+                    out.append(f"{start}-{prev}" if prev != start else str(start))
+                    start = prev = page
+                if i == len(pages) - 1:
+                    out.append(f"{start}-{prev}" if prev != start else str(start))
+            return ",".join(out)
+        items = [f"{name}={ranges(sorted(pages))}" for name, pages in parts.items()]
+        items += [f"?{label}={ranges(sorted(pages))}" for label, pages in exclusions.items()]
+        return "; ".join(items) or "none"
+
+    @staticmethod
+    def parse_page_spec(spec):
+        """Parse 'Piano=1-2,5;Drums=3' into {'Piano': [1, 2, 5], 'Drums': [3]}."""
+        result = {}
+        for item in filter(None, (s.strip() for s in spec.split(";"))):
+            name, _, pages = item.partition("=")
+            numbers = []
+            for piece in pages.split(","):
+                low, _, high = piece.strip().partition("-")
+                numbers += range(int(low), int(high or low) + 1)
+            result[name.strip()] = numbers
+        return result
+
+    def update_map(self, map_path, number=None, title=None, arrangement=None, assign=None, exclude=None):
+        """Fill reviewed metadata, parts and exclusions into a draft page map."""
+        map_path = Path(map_path)
+        data = yaml.safe_load(map_path.read_text(encoding="utf-8"))
+        for key, value in (("song_number", number), ("song_title", title), ("arrangement", arrangement)):
+            if value is not None:
+                data[key] = value
+        if assign is not None:
+            data["parts"] = self.parse_page_spec(assign)
+        if exclude is not None:
+            data["excluded_pages"] = self.parse_page_spec(exclude)
+        map_path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+    def contact_sheets(self, file_path, out_dir=None, per_sheet=24, dpi=90, header_fraction=0.15, cols=3):
+        """Write labelled page-header strips (title and instrument line) so a chart can be
+        reviewed from a few small images instead of every full page."""
+        from PIL import Image, ImageDraw, ImageFont
+        try:
+            font = ImageFont.load_default(size=24)
+        except TypeError:
+            font = ImageFont.load_default()
+        file_path = Path(file_path)
+        out_dir = Path(out_dir) if out_dir else file_path.with_name(f"{file_path.stem}_headers")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        strips = []
+        for page in range(1, len(PdfReader(file_path).pages) + 1):
+            image = convert_from_path(file_path, dpi=dpi, first_page=page, last_page=page)[0].convert("L")
+            strips.append(image.crop((0, 0, image.width, int(image.height * header_fraction))))
+        paths = []
+        for start in range(0, len(strips), per_sheet):
+            group = strips[start:start + per_sheet]
+            cell_w, cell_h = max(s.width for s in group), max(s.height for s in group)
+            rows = -(-len(group) // cols)
+            sheet = Image.new("L", (cell_w * cols, cell_h * rows), 255)
+            draw = ImageDraw.Draw(sheet)
+            for i, strip in enumerate(group):
+                x, y = (i % cols) * cell_w, (i // cols) * cell_h
+                sheet.paste(strip, (x, y))
+                draw.rectangle((x, y, x + cell_w - 1, y + cell_h - 1), outline=0)
+                label = f"p{start + i + 1}"
+                draw.rectangle((x, y, x + 8 * len(label) * 3 + 6, y + 30), fill=255, outline=0)
+                draw.text((x + 4, y + 2), label, fill=0, font=font)
+            path = out_dir / f"headers_{start // per_sheet + 1}.png"
+            sheet.save(path)
+            paths.append(path)
+        self.logger.info("Header contact sheets: %s", ", ".join(str(p) for p in paths))
+        return paths
 
     @staticmethod
     def _file_hash(path):
@@ -569,13 +650,24 @@ if __name__ == "__main__":
     parser.add_argument('--dump', action='store_true', help='Dump raw OCR text to a file')
     parser.add_argument('--page-map', help='Reviewed YAML page map; without this option, create an OCR draft only')
     parser.add_argument('--output-dir', help='Existing parent directory for the reviewed parts folder')
+    parser.add_argument('--contact-sheet', action='store_true',
+                        help='Write labelled page-header images for compact visual review, then exit')
+    parser.add_argument('--song-number', help='With --page-map: set the song number in the map first')
+    parser.add_argument('--title', help='With --page-map: set the song title in the map first')
+    parser.add_argument('--arrangement', help='With --page-map: set the arranger in the map first')
+    parser.add_argument('--assign', help='With --page-map: set parts, e.g. "Piano=1-2;Drums=3"')
+    parser.add_argument('--exclude', help='With --page-map: set excluded pages, e.g. "Unrelated=5-6"')
     args = parser.parse_args()
 
     level = logging.DEBUG if args.debug else logging.INFO
     splitter = BigBandChartSplitter(config_path=args.config, log_level=level)
-    if args.page_map:
+    if args.contact_sheet:
+        splitter.contact_sheets(args.path)
+    elif args.page_map:
         if args.dump:
             parser.error("--dump is only available when creating an OCR draft")
+        if any(v is not None for v in (args.song_number, args.title, args.arrangement, args.assign, args.exclude)):
+            splitter.update_map(args.page_map, args.song_number, args.title, args.arrangement, args.assign, args.exclude)
         splitter.split_from_map(Path(args.path), Path(args.page_map), args.output_dir)
     else:
         if args.output_dir:
