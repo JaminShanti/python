@@ -71,6 +71,13 @@ Moxfield, run `moxfield_deck_downloader.py`, then run this tool again. Applied
 swaps drop out of the lists and the needed-cards file shrinks. Decks are matched
 to recommendations by the commander on the first line of the cached list.
 
+### Cards you want to keep
+
+List cards you never want suggested as cuts in `magic_game_scripts\keep_cards.yaml`.
+Use `all` for every deck, or `decks` keyed by the Moxfield cache file name
+(`marwyn`, `azami`, ...). Kept cards still show up if the scanner recommends them;
+they are just never reported under Cut.
+
 ## Moxfield deck downloader
 
 List your decks in `magic_game_scripts\moxfield_cache\moxfield_decks.yaml`

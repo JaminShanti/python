@@ -125,3 +125,31 @@ def test_removing_last_entry_keeps_an_empty_list(chart, monkeypatch):
     monkeypatch.setattr(recovery, "rclone", lambda *command: b"pdf data" if command[0] == "cat" else b"")
     recovery.main(args + ["--apply"])
     assert yaml.safe_load(active.read_text()) == {"Alto Sax II": []}
+
+
+def test_find_missing_entry_and_compact_ranges():
+    active = {"Alto Sax I": ["486 - A Song", "7 - Other"], "Piano": ["486 - A Song"]}
+    assert recovery.find_missing_entry(active, "486") == "486 - A Song"
+    assert recovery.find_missing_entry(active, "99") is None
+    splitter = recovery.BigBandChartSplitter
+    assert splitter._compact_ranges({"Piano": [1, 2, 3, 5]}, {"x": [9]}) == "Piano=1-3,5; ?x=9"
+
+
+def test_ensure_preparation_rows_is_idempotent(tmp_path):
+    inventory = tmp_path / "inv.csv"
+    inventory.write_text("Source folder,Source part,Song number,Song title,Instrument,Dropbox status,Dropbox paths,Prepared file,Review note\r\nf,old.pdf,1,T,Piano,s,,,\r\n", encoding="utf-8-sig")
+    for _ in range(2):
+        recovery.ensure_preparation_rows(inventory, "f", "1", "T", ["Piano", "Drums"])
+    rows = list(csv.DictReader(inventory.read_text(encoding="utf-8-sig").splitlines()))
+    assert [r["Source part"] for r in rows] == ["old.pdf", "Piano - 1 T.pdf", "Drums - 1 T.pdf"]
+
+
+def test_parse_page_spec_and_update_map(tmp_path):
+    spec = recovery.BigBandChartSplitter.parse_page_spec("Piano=1-2,5;Drums=3")
+    assert spec == {"Piano": [1, 2, 5], "Drums": [3]}
+    path = tmp_path / "m.yaml"
+    path.write_text("song_number: ''\nsong_title: ''\narrangement: ''\nparts: {}\nexcluded_pages: {}\n")
+    splitter = recovery.BigBandChartSplitter.__new__(recovery.BigBandChartSplitter)
+    splitter.update_map(path, "7", "T", "A", "Piano=1-2", "Junk=3")
+    data = yaml.safe_load(path.read_text())
+    assert data["song_number"] == "7" and data["parts"] == {"Piano": [1, 2]} and data["excluded_pages"] == {"Junk": [3]}

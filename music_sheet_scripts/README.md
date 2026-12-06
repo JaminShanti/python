@@ -51,6 +51,18 @@ for charts set aside. Substitute your own paths as needed.
    to `not_processing` without overwriting an existing file; remove its draft
    and dump only after the move succeeds and they are no longer needed.
 
+Token-saving tips when an AI assistant helps with review: run
+`music_part_splitter.py <pdf> --contact-sheet` to get a few labelled
+page-header images (title and instrument line, 24 pages per image) instead of
+viewing full pages; the OCR draft log now prints one compact summary line
+(`Part=1-2,...; ?OCR not identified=4,6`) instead of one line per page (use `-d`
+for per-page detail). With `--page-map`, `--song-number`, `--title`,
+`--arrangement`, `--assign "Piano=1-2;Drums=3"` and `--exclude "Reason=5-6"` fill
+the reviewed map before splitting, so no manual YAML edit is needed. In recovery, `--all-missing`, an inferred
+`--missing-entry` and a default `--preparation-inventory` (beside the parts
+folder) shorten the command, and `--create-preparation-rows --apply` adds the
+preparation rows for you. Visual review is still required.
+
 The manual review and upload workflow does not update the missing-parts
 inventories. Use the recovery workflow below when those inventories need to be
 updated, or reconcile them separately after verifying the Dropbox files.
