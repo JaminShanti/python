@@ -12,7 +12,6 @@ def test_default_cache_is_script_relative(monkeypatch, tmp_path):
     monkeypatch.setattr(module.MTGDeckScanner, "_fetch_game_changers", lambda self: set())
     monkeypatch.setattr(module.MTGDeckScanner, "_load_config_urls", lambda self: [])
     monkeypatch.setattr(module.MTGDeckScanner, "_load_exclusions", lambda self: {})
-    monkeypatch.setattr(module.MTGDeckScanner, "_load_bracket_2_exclusions", lambda self: {})
     monkeypatch.setattr(module.MTGDeckScanner, "_load_cache", lambda self, *args, **kwargs: {})
     scanner = module.MTGDeckScanner()
     assert Path(scanner.cache_dir) == Path(module.__file__).resolve().parent / "mtg_scanner_cache"
@@ -23,6 +22,43 @@ def test_cache_root_override(monkeypatch, tmp_path):
     monkeypatch.setattr(module.MTGDeckScanner, "_fetch_game_changers", lambda self: set())
     scanner = module.MTGDeckScanner()
     assert Path(scanner.cache_dir) == tmp_path / "mtg_scanner_cache"
+
+
+def test_ranked_cards_prefers_permanents_on_ties(monkeypatch, tmp_path):
+    from collections import Counter
+    monkeypatch.setattr(module.MTGDeckScanner, "_fetch_game_changers", lambda self: set())
+    monkeypatch.setattr(module.MTGDeckScanner, "_load_cache", lambda self, *a, **k: {})
+    scanner = module.MTGDeckScanner(cache_dir=str(tmp_path))
+    types = {"Top": "Instant", "Pot": "Enchantment", "Pop": "Sorcery", "Low": "Instant"}
+    monkeypatch.setattr(scanner, "get_scryfall_data", lambda n: (n, types[n], True, False))
+
+    counter = Counter({"Top": 9, "Pop": 5, "Pot": 5, "Low": 1})
+
+    assert [c for c, _ in scanner._ranked_cards(counter)] == ["Top", "Pot", "Pop", "Low"]
+
+
+def test_two_card_combo_drops_both_pieces_and_refills(monkeypatch, tmp_path):
+    from collections import Counter
+    monkeypatch.setattr(module.MTGDeckScanner, "_fetch_game_changers", lambda self: set())
+    monkeypatch.setattr(module.MTGDeckScanner, "_load_cache", lambda self, *a, **k: {})
+    scanner = module.MTGDeckScanner(cache_dir=str(tmp_path))
+    monkeypatch.setattr(scanner, "get_scryfall_data", lambda n: (n, "Creature", True, False))
+
+    class FakeAuditor:
+        def __init__(self, cache_dir):
+            pass
+
+        def two_card_combos(self, commander, names):
+            return [("Onyx", "Smog")] if "Onyx" in names and "Smog" in names else []
+
+    monkeypatch.setattr(module.bracket_rules, "BracketAuditor", FakeAuditor)
+    counter = Counter({"Onyx": 20, "Smog": 5, "Filler": 3, "Extra": 2})
+    pool = ["Onyx", "Smog"]
+
+    scanner._resolve_two_card_combos(pool, counter, "Cmdr", 3, 3, 0, 2)
+
+    assert pool == ["Filler", "Extra"]
+    assert {"onyx", "smog"} <= scanner._combo_blocked
 
 
 def test_topdeck_url_cache_expires_after_seven_days(monkeypatch, tmp_path):
@@ -363,7 +399,6 @@ def test_analyze_commander_bounds_data_driven_land_target(capsys, tmp_path, sour
                               "Instant", "Sorcery", "Planeswalker")
     scanner.ui_noise = list(scanner.type_hierarchy)
     scanner.excluded_cards = {}
-    scanner.b2_exclusions = {}
     scanner.min_percentage = 0.2
     scanner.debug = False
     scanner.snapshot_file = str(tmp_path / "snapshots.json")
@@ -393,7 +428,6 @@ def test_analyze_commander_keeps_nonbasic_lands_when_basics_fill_target(capsys, 
                               "Instant", "Sorcery", "Planeswalker")
     scanner.ui_noise = list(scanner.type_hierarchy)
     scanner.excluded_cards = {}
-    scanner.b2_exclusions = {}
     scanner.min_percentage = 0.2
     scanner.debug = False
     scanner.snapshot_file = str(tmp_path / "snapshots.json")
@@ -411,7 +445,7 @@ def test_analyze_commander_keeps_nonbasic_lands_when_basics_fill_target(capsys, 
     assert "25 Swamp" in output
     assert "1 Land 0" in output
     saved = module.json.loads((tmp_path / "recommended_decks.json").read_text(encoding="utf-8"))
-    assert "25 Swamp" in saved["Test|None"]["deck"]["Land"]
+    assert "25 Swamp" in saved["Test|5"]["deck"]["Land"]
 
 
 def test_analyze_commander_warns_instead_of_overfilling_lands(capsys, tmp_path):
@@ -422,7 +456,6 @@ def test_analyze_commander_warns_instead_of_overfilling_lands(capsys, tmp_path):
                               "Instant", "Sorcery", "Planeswalker")
     scanner.ui_noise = list(scanner.type_hierarchy)
     scanner.excluded_cards = {}
-    scanner.b2_exclusions = {}
     scanner.min_percentage = 0.2
     scanner.debug = False
     scanner.snapshot_file = str(tmp_path / "snapshots.json")

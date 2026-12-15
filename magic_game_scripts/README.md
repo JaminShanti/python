@@ -9,6 +9,14 @@ caches; review prices and availability before making purchasing decisions.
 
 ![MTG tools workflow](docs/workflow.svg)
 
+Typical order (sections below follow it):
+
+1. Run the commander deck scanner.
+2. Run the Moxfield deck downloader, then deck changes, to see what to add and cut.
+3. Edit your decks on Moxfield by hand.
+4. Re-run the downloader and deck changes; applied swaps drop out of the lists.
+5. Shop for what's still needed with the price dip detector and Mighty Meeple.
+
 ## Commander deck scanner
 
 Create `magic_game_scripts\mtg_scanner_cache\mtg_scanner_config.yaml` with
@@ -42,41 +50,27 @@ land target, the scanner warns and leaves the deck incomplete. Older deck caches
 are refreshed to correct previously misparsed card names, so the first run after
 upgrading may take longer. Add excluded card names, one per line, to
 `mtg_scanner_cache\excluded_cards.txt`; `old name -> replacement` entries
-specify substitutions. Optional `bracket_2_exclusions.yaml` can group lists of
-card names under `bracket_2_exclusions` by reason. Setting `CACHE_ROOT` moves
+specify substitutions; keep it for cards that are too expensive to buy. Brackets follow the
+December 14, 2026 Commander update. The scanner enforces the Game Changer cap
+(none in Brackets 1-2, 3 in Bracket 3, 6 in Bracket 4, unlimited in Bracket 5),
+no Permanent Fast Mana in Bracket 3 and at most 3 in Bracket 4. Ties in
+popularity go to permanents over instants and sorceries. For Brackets 1-3 it also
+asks Commander Spellbook about the picked list and drops both pieces of any
+definite two-card combo, then refills the slots; if the service is unreachable
+the check is skipped. It does not filter extra turns or land denial; the
+deck-changes report checks those.
+Cards listed under `avoid_below_bracket_4` in `commander_rules.yaml` (for
+example Walking Ballista) are skipped in Brackets 1-3 only.
+Game Changers are marked `*` in Brackets 3-4.
+`mtg_scanner_cache\commander_rules.yaml` layers Game Changer additions and
+removals, forced legality and the Permanent Fast Mana list over Scryfall, which
+can lag announcements. Setting `CACHE_ROOT` moves
 the scanner's `mtg_scanner_cache` under that directory. Each
 run saves the final list per commander and bracket in
 `mtg_scanner_cache\decklist_snapshots.json`; later runs print a
 "New Since Last Run" section at the top of the list with cards that were not in
 the previous run (nothing is shown on the first run). The companion
 `mtg_deck_scraper.py` is used by the scanner and is not a standalone CLI.
-
-## Deck changes (scanner vs. Moxfield)
-
-```powershell
-python .\magic_game_scripts\mtg_deck_changes.py
-python .\magic_game_scripts\mtg_deck_changes.py --deck magda
-```
-
-Each scanner run saves the full recommended lists (with counts) to
-`mtg_scanner_cache\recommended_decks.json`. This tool compares them with the
-cached Moxfield decks and prints the cards to add, cards to cut, and basic-land
-count changes per deck. It also writes `mtg_scanner_cache\deck_changes.json` and
-rewrites `mtg_scanner_cache\needed_cards.txt` with only the recommended cards
-missing from your Moxfield decks; the dip detector and Mighty Meeple scanner
-read that file. The scanner refreshes both files at the end of each run.
-
-Moxfield is edited by hand: scan, review the changes, edit the decks on
-Moxfield, run `moxfield_deck_downloader.py`, then run this tool again. Applied
-swaps drop out of the lists and the needed-cards file shrinks. Decks are matched
-to recommendations by the commander on the first line of the cached list.
-
-### Cards you want to keep
-
-List cards you never want suggested as cuts in `magic_game_scripts\keep_cards.yaml`.
-Use `all` for every deck, or `decks` keyed by the Moxfield cache file name
-(`marwyn`, `azami`, ...). Kept cards still show up if the scanner recommends them;
-they are just never reported under Cut.
 
 ## Moxfield deck downloader
 
@@ -101,6 +95,46 @@ Each deck is saved as a plain decklist in `moxfield_cache\decks\<name>.txt`
 non-foil). `review_mighty_meeple.py` can import these files; it currently reads
 only the card name. The script calls
 Moxfield's JSON API with a browser User-Agent; no browser is needed.
+
+## Deck changes (scanner vs. Moxfield)
+
+Run the Moxfield deck downloader first so the cached decks are current.
+
+```powershell
+python .\magic_game_scripts\mtg_deck_changes.py
+python .\magic_game_scripts\mtg_deck_changes.py --deck magda
+```
+
+Each scanner run saves the full recommended lists (with counts) to
+`mtg_scanner_cache\recommended_decks.json`. This tool compares them with the
+cached Moxfield decks and prints the cards to add, cards to cut, and basic-land
+count changes per deck. It also writes `mtg_scanner_cache\deck_changes.json` and
+rewrites `mtg_scanner_cache\needed_cards.txt` with only the recommended cards
+missing from your Moxfield decks; the dip detector and Mighty Meeple scanner
+read that file. The scanner refreshes both files at the end of each run.
+
+Moxfield is edited by hand: scan, review the changes, edit the decks on
+Moxfield, run `moxfield_deck_downloader.py`, then run this tool again. Applied
+swaps drop out of the lists and the needed-cards file shrinks. Decks are matched
+to recommendations by the commander on the first line of the cached list.
+
+For decks whose scanner config sets a `bracket`, the report also lists bracket
+violations in your Moxfield deck, using only official rules: Game Changers over
+the bracket's limit, Permanent Fast Mana, and banned cards. When a limit is
+exceeded only the excess cards are flagged, starting with cards the scanner did
+not recommend. They are added to
+Cut, even if they are in `keep_cards.yaml`. Commander Spellbook
+(`mtg_bracket_rules.py`) is also queried for definite two-card combos, multiple
+extra-turn cards and mass land denial; if it is unreachable, those checks are
+skipped. Decks without a configured
+bracket are treated as Bracket 5, which only flags banned cards.
+
+### Cards you want to keep
+
+List cards you never want suggested as cuts in `magic_game_scripts\mtg_scanner_cache\keep_cards.yaml`.
+Use `all` for every deck, or `decks` keyed by the Moxfield cache file name
+(`marwyn`, `azami`, ...). Kept cards still show up if the scanner recommends them;
+they are just never reported under Cut.
 
 ## Price dip detector
 
@@ -134,5 +168,5 @@ selected matches.
 Inventory and review state are stored in `meeple_cache`.
 
 The cache directories and newly generated output are Git-ignored; back them up
-independently if needed. The dated sample reports in `mtg_dip_output` are tracked.
+independently if needed. Generated reports in `mtg_dip_output` are Git-ignored too.
 Run the Magic tests with `python -m pytest magic_game_scripts\tests`.

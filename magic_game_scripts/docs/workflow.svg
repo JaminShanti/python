@@ -19,12 +19,12 @@
   <line x1="270" y1="95" x2="328" y2="95" stroke="#555" marker-end="url(#a)"/>
 
   <rect x="630" y="60" width="240" height="70" rx="8" fill="#e8f5e9" stroke="#388e3c"/>
-  <text x="750" y="85" text-anchor="middle" font-weight="bold">moxfield_deck_downloader.py</text>
+  <text x="750" y="85" text-anchor="middle" font-weight="bold">2. moxfield_deck_downloader.py</text>
   <text x="750" y="105" text-anchor="middle">moxfield_cache/decks/*.txt</text>
   <text x="750" y="120" text-anchor="middle">(your current decks)</text>
 
   <rect x="330" y="190" width="240" height="70" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
-  <text x="450" y="215" text-anchor="middle" font-weight="bold">2. mtg_deck_changes.py</text>
+  <text x="450" y="215" text-anchor="middle" font-weight="bold">3. mtg_deck_changes.py</text>
   <text x="450" y="235" text-anchor="middle">diff recommendations</text>
   <text x="450" y="250" text-anchor="middle">vs. Moxfield decks</text>
   <line x1="450" y1="130" x2="450" y2="188" stroke="#555" marker-end="url(#a)"/>
@@ -36,12 +36,12 @@
   <line x1="450" y1="260" x2="450" y2="318" stroke="#555" marker-end="url(#a)"/>
 
   <rect x="80" y="440" width="270" height="70" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
-  <text x="215" y="465" text-anchor="middle" font-weight="bold">mtg_dip_detector.py</text>
+  <text x="215" y="465" text-anchor="middle" font-weight="bold">5. mtg_dip_detector.py</text>
   <text x="215" y="485" text-anchor="middle">price dips on needed cards</text>
   <text x="215" y="500" text-anchor="middle">PDF with "For Deck" column</text>
 
   <rect x="550" y="440" width="270" height="70" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
-  <text x="685" y="465" text-anchor="middle" font-weight="bold">review_mighty_meeple.py</text>
+  <text x="685" y="465" text-anchor="middle" font-weight="bold">5. review_mighty_meeple.py</text>
   <text x="685" y="485" text-anchor="middle">store stock for needed cards</text>
   <text x="685" y="500" text-anchor="middle">"Needed for: deck" + cart links</text>
 
@@ -49,9 +49,9 @@
   <path d="M450,380 L450,410 L685,410 L685,438" fill="none" stroke="#555" marker-end="url(#a)"/>
 
   <rect x="30" y="190" width="240" height="70" rx="8" fill="#fce4ec" stroke="#c2185b"/>
-  <text x="150" y="215" text-anchor="middle" font-weight="bold">3. Buy cards, edit decks on</text>
-  <text x="150" y="235" text-anchor="middle" font-weight="bold">Moxfield (manual)</text>
-  <text x="150" y="250" text-anchor="middle">then re-run downloader + scanner</text>
+  <text x="150" y="215" text-anchor="middle" font-weight="bold">4. Edit decks on Moxfield</text>
+  <text x="150" y="235" text-anchor="middle" font-weight="bold">(manual)</text>
+  <text x="150" y="250" text-anchor="middle">then re-run 2 and 3</text>
   <path d="M80,438 L80,420 L10,420 L10,225 L28,225" fill="none" stroke="#c2185b" stroke-dasharray="5" marker-end="url(#a)"/>
   <path d="M150,190 L150,162 L750,162 L750,132" fill="none" stroke="#c2185b" stroke-dasharray="5" marker-end="url(#a)"/>
 </svg>
