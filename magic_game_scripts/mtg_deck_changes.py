@@ -15,6 +15,11 @@ from datetime import datetime
 
 import yaml
 
+try:
+    from .mtg_bracket_rules import DEFAULT_BRACKET, BracketAuditor
+except ImportError:
+    from mtg_bracket_rules import DEFAULT_BRACKET, BracketAuditor
+
 BASICS = {"plains", "island", "swamp", "mountain", "forest", "wastes"}
 PRINTING_SUFFIX = re.compile(r"\s+\([A-Za-z0-9]+\)\s+\S+(\s+\*[FE]\*)?$")
 
@@ -99,7 +104,7 @@ def compare(recommended, current, keep=frozenset()):
     return sorted(adds), sorted(cuts), sorted(basics)
 
 
-def build_changes(recommended_file, decks_dir, keep_cards=None):
+def build_changes(recommended_file, decks_dir, keep_cards=None, auditor=None):
     keep_cards = keep_cards or {}
     with open(recommended_file, encoding="utf-8") as f:
         scans = json.load(f)
@@ -112,17 +117,31 @@ def build_changes(recommended_file, decks_dir, keep_cards=None):
             changes[entry["commander"]] = {"error": "no matching Moxfield deck in cache"}
             continue
         keep = keep_cards.get("*", set()) | keep_cards.get(deck["file"].lower(), set())
-        adds, cuts, basics = compare(recommended_cards(entry["deck"]), {
+        recommended = recommended_cards(entry["deck"])
+        adds, cuts, basics = compare(recommended, {
             key: value for key, value in deck["cards"].items() if key != commander
         }, keep)
         scanned = datetime.fromisoformat(entry["updated"])
+        violations = []
+        bracket = entry.get("bracket") or DEFAULT_BRACKET
+        if auditor is not None:
+            violations = auditor.violations(
+                [name for key, (name, _) in deck["cards"].items() if key != commander],
+                bracket,
+                commander=entry["commander"],
+                preferred=set(recommended),
+            )
+            # Rule breakers are cut even when the card is on the keep list.
+            cuts = sorted(set(cuts) | {card for card, _ in violations})
         changes[entry["commander"]] = {
             "deck_file": deck["file"],
+            "bracket": bracket,
             "scanned": entry["updated"],
             "moxfield_synced": deck["synced"].isoformat(timespec="seconds"),
             "moxfield_older_than_scan": deck["synced"] < scanned,
             "add": adds,
             "cut": cuts,
+            "violations": [{"card": c, "reason": r} for c, r in violations],
             "basics": [{"name": n, "have": h, "want": w} for n, h, w in basics],
         }
     return changes
@@ -145,6 +164,12 @@ def print_changes(changes):
               f"scanned {change['scanned']})")
         print(f"  Add ({len(change['add'])}): {'; '.join(change['add']) or 'none'}")
         print(f"  Cut ({len(change['cut'])}): {'; '.join(change['cut']) or 'none'}")
+        if change.get("bracket"):
+            violations = change.get("violations", [])
+            print(f"  Bracket {change['bracket']} violations ({len(violations)}): "
+                  f"{'none' if not violations else ''}")
+            for item in violations:
+                print(f"    - {item['card']}: {item['reason']}")
         for basic in change["basics"]:
             print(f"  Basics: {basic['name']} {basic['have']} -> {basic['want']}")
 
@@ -166,7 +191,8 @@ def main(argv=None, base_dir=None):
     changes = build_changes(
         recommended_file,
         os.path.join(base_dir, "moxfield_cache", "decks"),
-        load_keep_cards(os.path.join(base_dir, "keep_cards.yaml")),
+        load_keep_cards(os.path.join(scanner_cache, "keep_cards.yaml")),
+        BracketAuditor(scanner_cache),
     )
     needed = write_needed_cards(changes, os.path.join(scanner_cache, "needed_cards.txt"))
     with open(os.path.join(scanner_cache, "deck_changes.json"), "w", encoding="utf-8") as f:

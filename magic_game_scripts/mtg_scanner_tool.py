@@ -13,19 +13,23 @@ import yaml
 from playwright.sync_api import sync_playwright
 
 if __package__:
+    from . import mtg_bracket_rules as bracket_rules
     from .mtg_deck_changes import build_changes, write_needed_cards
     from .mtg_deck_scraper import TopDeckDeckScraper
 else:
+    import mtg_bracket_rules as bracket_rules
     from mtg_deck_changes import build_changes, write_needed_cards
     from mtg_deck_scraper import TopDeckDeckScraper
 
 
 class MTGDeckScanner:
+    MAX_FAST_MANA_BRACKET_4 = bracket_rules.MAX_FAST_MANA_BRACKET_4
+
     def __init__(
         self,
         cache_dir=None,
         config_filename="mtg_scanner_config.yaml",
-        b2_exclusions_filename="bracket_2_exclusions.yaml",
+        rules_filename="commander_rules.yaml",
         min_percentage=0.20,
         debug=False,
     ):
@@ -37,7 +41,7 @@ class MTGDeckScanner:
         os.makedirs(self.cache_dir, exist_ok=True)
 
         self.config_file = os.path.join(self.cache_dir, config_filename)
-        self.b2_exclusions_filename = b2_exclusions_filename
+        self.rules_filename = rules_filename
         self.urls_cache_file = os.path.join(self.cache_dir, "topdeck_urls_cache.pkl")
         self.scryfall_cache_file = os.path.join(self.cache_dir, "scryfall_data.pkl")
         self.deck_cache_file = os.path.join(self.cache_dir, "topdeck_deck_data.pkl")
@@ -60,8 +64,10 @@ class MTGDeckScanner:
 
         self.commander_targets = self._load_config_urls()
         self.excluded_cards = self._load_exclusions()
-        self.b2_exclusions = self._load_bracket_2_exclusions()
-        self.game_changers = self._fetch_game_changers()
+        self.rules = self._load_commander_rules()
+        self.game_changers = self._apply_game_changer_rules(self._fetch_game_changers())
+        self._selected_pool = []
+        self._combo_blocked = set()
 
         self.topdeck_cache = self._load_cache(self.urls_cache_file, ttl_seconds=7 * 86400)
         self.deck_cache = self._load_cache(self.deck_cache_file)
@@ -133,39 +139,14 @@ class MTGDeckScanner:
                         exclusions[line.lower()] = None
         return exclusions
 
-    def _load_bracket_2_exclusions(self):
-        search_paths = [
-            os.path.join(self.cache_dir, self.b2_exclusions_filename),
-            os.path.join(os.path.abspath(os.path.dirname(__file__)), self.b2_exclusions_filename),
-        ]
-        for path in search_paths:
-            if os.path.exists(path):
-                try:
-                    with open(path, "r", encoding="utf-8") as f:
-                        data = yaml.safe_load(f) or {}
-                    categories = data.get("bracket_2_exclusions", data)
-                    lookup = {}
-                    if isinstance(categories, dict):
-                        for reason, cards in categories.items():
-                            if isinstance(cards, list):
-                                for card in cards:
-                                    if card:
-                                        lookup[str(card).strip().lower()] = str(reason)
-                    return lookup
-                except Exception as e:
-                    print(f"Error parsing Bracket 2 exclusions file {path}: {e}")
-        return {}
+    def _load_commander_rules(self):
+        return bracket_rules.load_commander_rules(self.cache_dir, self.rules_filename)
 
-    def _is_bracket_2_excluded(self, card_name):
-        if not self.b2_exclusions:
-            return False, ""
-        full_lower = card_name.strip().lower()
-        if full_lower in self.b2_exclusions:
-            return True, self.b2_exclusions[full_lower]
-        front_lower = card_name.split(" // ")[0].strip().lower()
-        if front_lower in self.b2_exclusions:
-            return True, self.b2_exclusions[front_lower]
-        return False, ""
+    def _apply_game_changer_rules(self, game_changers):
+        return bracket_rules.apply_game_changer_rules(game_changers, self.rules)
+
+    def _is_fast_mana(self, name):
+        return name.split(" // ")[0].strip().lower() in self.rules["fast_mana"]
 
     def _is_card_allowed(self, card, scry_data, commander_name, bracket, gc_count, max_gc, verbose=False):
         """Centralized exclusion and bracket gatekeeper for all card-selection passes."""
@@ -183,19 +164,36 @@ class MTGDeckScanner:
         if not is_legal:
             return False
 
+        if (
+            bracket_rules._key(card) in self._combo_blocked
+            or bracket_rules._key(real_name) in self._combo_blocked
+        ):
+            return False
+
+        if str(bracket) in ("1", "2", "3") and (
+            card.lower() in self.rules["avoid_below_4"]
+            or real_name.lower() in self.rules["avoid_below_4"]
+        ):
+            if verbose:
+                print(f"   -> Bracket {bracket} avoids infinite-combo piece. Excluded '{card}'.")
+            return False
+
         if is_gc and gc_count >= max_gc:
             if verbose:
                 print(f"   -> Bracket {bracket} Game Changer cap reached. Excluded '{card}'.")
             return False
 
-        if str(bracket) in ["1", "2"]:
-            b2_hit, b2_reason = self._is_bracket_2_excluded(card)
-            if not b2_hit and real_name != card:
-                b2_hit, b2_reason = self._is_bracket_2_excluded(real_name)
-            if b2_hit:
+        if is_gc and self._is_fast_mana(real_name):
+            if str(bracket) == "3":
                 if verbose:
-                    print(f"   -> Bracket {bracket} [{b2_reason}] filter. Excluded '{card}'.")
+                    print(f"   -> Bracket 3 forbids Permanent Fast Mana. Excluded '{card}'.")
                 return False
+            if str(bracket) == "4":
+                picked = sum(1 for c in self._selected_pool if self._is_fast_mana(c))
+                if picked >= self.MAX_FAST_MANA_BRACKET_4:
+                    if verbose:
+                        print(f"   -> Bracket 4 fast mana cap reached. Excluded '{card}'.")
+                    return False
 
         return True
 
@@ -285,6 +283,10 @@ class MTGDeckScanner:
                 decks = json.load(f)
         except (OSError, ValueError):
             decks = {}
+        decks = {
+            key: value for key, value in decks.items()
+            if value.get("commander") != commander_name
+        }
         decks[f"{commander_name}|{bracket}"] = {
             "commander": commander_name,
             "bracket": bracket,
@@ -308,7 +310,9 @@ class MTGDeckScanner:
         if not os.path.isdir(decks_dir) or not os.path.exists(recommended_file):
             return
         try:
-            changes = build_changes(recommended_file, decks_dir)
+            changes = build_changes(
+                recommended_file, decks_dir, auditor=bracket_rules.BracketAuditor(self.cache_dir)
+            )
             needed = write_needed_cards(changes, self.needed_cards_file)
             with open(os.path.join(self.cache_dir, "deck_changes.json"), "w", encoding="utf-8") as f:
                 json.dump(changes, f, indent=2, ensure_ascii=False)
@@ -354,7 +358,102 @@ class MTGDeckScanner:
         self._save_cache(self.topdeck_cache, self.urls_cache_file)
         return urls
 
+    def _ranked_cards(self, card_counter):
+        """Most popular first; permanents beat instants and sorceries when popularity ties."""
+        ranked = []
+        pending = []
+        for card, count in card_counter.most_common():
+            if pending and pending[0][1] != count:
+                ranked.extend(self._permanents_first(pending))
+                pending = []
+            pending.append((card, count))
+        ranked.extend(self._permanents_first(pending))
+        return ranked
+
+    def _permanents_first(self, tied):
+        if len(tied) < 2:
+            return tied
+
+        def is_spell(item):
+            type_line = self.get_scryfall_data(item[0])[1]
+            return "Instant" in type_line or "Sorcery" in type_line
+
+        return sorted(tied, key=is_spell)
+
+    def _resolve_two_card_combos(self, pool, card_counter, commander_name, bracket,
+                                 max_gc, target_non_basics, target_spells):
+        """Brackets 1-3 forbid two-card combos: drop both pieces and refill."""
+        if str(bracket) not in ("1", "2", "3"):
+            return
+        auditor = bracket_rules.BracketAuditor(self.cache_dir)
+        for _ in range(10):
+            combos = auditor.two_card_combos(commander_name, pool)
+            changed = False
+            for names in combos:
+                keys = {bracket_rules._key(n) for n in names}
+                members = [c for c in pool if bracket_rules._key(c) in keys]
+                if len(members) < 2:
+                    continue
+                for card in members:
+                    pool.remove(card)
+                self._combo_blocked |= keys
+                print(f"   -> Bracket {bracket} two-card combo ({' + '.join(names)}). Dropped both pieces.")
+                changed = True
+            if not changed:
+                return
+            self._refill_pool(pool, card_counter, commander_name, bracket,
+                              max_gc, target_non_basics, target_spells)
+
+    def _refill_pool(self, pool, card_counter, commander_name, bracket,
+                     max_gc, target_non_basics, target_spells):
+        def tally():
+            lands = spells = gcs = 0
+            for card in pool:
+                data = self.get_scryfall_data(card)
+                if self.categorize_card(data[1]) == "Land":
+                    lands += 1
+                else:
+                    spells += 1
+                gcs += bool(data[3])
+            return lands, spells, gcs
+
+        lands, spells, gcs = tally()
+        for card, _ in self._ranked_cards(card_counter):
+            if lands >= target_non_basics and spells >= target_spells:
+                break
+            if (
+                card in pool
+                or card in self.ui_noise
+                or card.lower() == commander_name.lower()
+                or card.lower() in self.excluded_cards
+            ):
+                continue
+            data = self.get_scryfall_data(card)
+            if not self._is_card_allowed(card, data, commander_name, bracket, gcs, max_gc):
+                continue
+            if self.categorize_card(data[1]) == "Land":
+                if lands >= target_non_basics:
+                    continue
+                lands += 1
+            else:
+                if spells >= target_spells:
+                    continue
+                spells += 1
+            pool.append(card)
+            gcs += bool(data[3])
+
     def get_scryfall_data(self, card_name):
+        real_name, type_line, is_legal, is_gc = self._get_scryfall_data(card_name)
+        # Local rules win over Scryfall, which lags announcements and caches stale flags.
+        lowered = {real_name.lower(), card_name.lower()}
+        if lowered & self.rules["unbanned"]:
+            is_legal = True
+        if lowered & self.rules["banned"]:
+            is_legal = False
+        is_gc = bool(lowered & self.game_changers)
+        return real_name, type_line, is_legal, is_gc
+
+    def _get_scryfall_data(self, card_name):
         if card_name in self.scryfall_cache:
             cached_data = self.scryfall_cache[card_name]
             if len(cached_data) == 3:
@@ -467,6 +566,7 @@ class MTGDeckScanner:
         return urls, valid
 
     def analyze_commander(self, page, commander_url, bracket=None):
+        bracket = bracket or bracket_rules.DEFAULT_BRACKET
         name_match = re.search(r"commander/([^?]+)", commander_url)
         commander_name = unquote(name_match.group(1)) if name_match else "Unknown Commander"
 
@@ -620,19 +720,24 @@ class MTGDeckScanner:
             max_gc = 0
         elif str(bracket) == "3":
             max_gc = 3
+        elif str(bracket) == "4":
+            max_gc = 6
         else:
             max_gc = 100
+        show_gc_marker = str(bracket) in ["3", "4"]
 
         target_non_basics = max(0, target_total_lands - total_avg_basics)
         target_spells = 99 - target_total_lands
 
         high_consensus_pool = []
+        self._selected_pool = high_consensus_pool
+        self._combo_blocked = set()
         gc_count = 0
         added_non_basics = 0
         added_spells = 0
 
         # Pass 1: Primary consensus selection (>= min_percentage)
-        for card, count in card_counter.most_common():
+        for card, count in self._ranked_cards(card_counter):
             if (
                 card in self.ui_noise
                 or card.lower() == commander_name.lower()
@@ -666,7 +771,7 @@ class MTGDeckScanner:
 
         # Prefer spells appearing in at least 5% of decks, then use rarer eligible spells.
         for minimum_frequency in (0.05, 0):
-            for card, count in card_counter.most_common():
+            for card, count in self._ranked_cards(card_counter):
                 if added_spells >= target_spells:
                     break
                 if (
@@ -690,6 +795,17 @@ class MTGDeckScanner:
                         if scry_data[3]:
                             gc_count += 1
 
+        self._resolve_two_card_combos(
+            high_consensus_pool, card_counter, commander_name, bracket,
+            max_gc, target_non_basics, target_spells,
+        )
+        gc_count = sum(1 for c in high_consensus_pool if self.get_scryfall_data(c)[3])
+        added_non_basics = sum(
+            1 for c in high_consensus_pool
+            if self.categorize_card(self.get_scryfall_data(c)[1]) == "Land"
+        )
+        added_spells = len(high_consensus_pool) - added_non_basics
+
         deck_list = {t: [] for t in self.type_order}
         deck_list["Commander"] = [f"1 {commander_name}"]
 
@@ -699,7 +815,7 @@ class MTGDeckScanner:
             real_name, type_line = scry_data[0], scry_data[1]
             category = self.categorize_card(type_line)
 
-            display_name = f"{real_name} *" if (str(bracket) == "3" and scry_data[3]) else real_name
+            display_name = f"{real_name} *" if (show_gc_marker and scry_data[3]) else real_name
             deck_list[category].append(f"1 {display_name}")
             current_count += 1
 
@@ -729,7 +845,7 @@ class MTGDeckScanner:
                     print(f"   -> Cut '{card}' (Instant) to meet maximum cap of {dynamic_max_instants}.")
 
             refill_needed = cards_removed
-            for card, _ in card_counter.most_common():
+            for card, _ in self._ranked_cards(card_counter):
                 if refill_needed == 0:
                     break
                 if (
@@ -750,7 +866,7 @@ class MTGDeckScanner:
 
                     real_name = scry_data[0]
                     display_name = (
-                        f"{real_name} *" if (str(bracket) == "3" and scry_data[3]) else real_name
+                        f"{real_name} *" if (show_gc_marker and scry_data[3]) else real_name
                     )
                     deck_list[cat].append(f"1 {display_name}")
                     high_consensus_pool.append(card)
@@ -764,7 +880,7 @@ class MTGDeckScanner:
         if current_instants < dynamic_min_instants:
             instant_deficit = dynamic_min_instants - current_instants
             next_best_instants = []
-            for card, _ in card_counter.most_common():
+            for card, _ in self._ranked_cards(card_counter):
                 if (
                     card in high_consensus_pool
                     or card in self.ui_noise
@@ -817,7 +933,7 @@ class MTGDeckScanner:
                 scry_data = self.get_scryfall_data(card)
                 real_name = scry_data[0]
                 display_name = (
-                    f"{real_name} *" if (str(bracket) == "3" and scry_data[3]) else real_name
+                    f"{real_name} *" if (show_gc_marker and scry_data[3]) else real_name
                 )
                 deck_list["Instant"].append(f"1 {display_name}")
                 current_count += 1
