@@ -16,6 +16,8 @@ Typical order (sections below follow it):
 3. Edit your decks on Moxfield by hand.
 4. Re-run the downloader and deck changes; applied swaps drop out of the lists.
 5. Shop for what's still needed with the price dip detector and Mighty Meeple.
+6. Optionally compare foreign language and alternate printings with the
+   TCGplayer variant scanner.
 
 ## Commander deck scanner
 
@@ -166,6 +168,69 @@ creates an empty configuration on first run. Imported names are added as targets
 with a default maximum price; the interactive review produces cart links for
 selected matches.
 Inventory and review state are stored in `meeple_cache`.
+
+## TCGplayer variant scanner
+
+This scanner is part of the deck-building and buying workflow: find good prices
+for cards you want, then decide whether to buy them from Mighty Meeple, your
+local store, or TCGplayer. Mighty Meeple is useful for local purchases, but its
+inventory and TCGplayer listings are separate; compare the options before
+buying. Since TCGplayer's normal printing pages can miss less common treatments
+and foreign-language copies are harder to search for, this tool also searches
+for those listings, including English alternate versions and less common
+products found through broader product-name searches. It compares delivered
+listing cost (item price plus shipping) and, when an English listing is
+available, only keeps a foreign-language listing if it is at least 30% cheaper
+by default. That discount accounts for the fact that foreign cards are harder
+to resell and your local store will not take them. If the scan finds no English
+baseline, it marks the foreign result as having no baseline instead of applying
+the discount rule. Change `foreign_min_discount_pct` in the config to adjust
+the threshold. English alternate versions are still useful local-store or
+TCGplayer options and do not need to meet the foreign-card discount.
+
+By default, scanning focuses on cards your decks still need, based on
+`mtg_scanner_cache\needed_cards.txt` and the deck change report. Imported
+Moxfield deck printings appear for comparison. It reads and creates
+`tcgplayer_cache\tcgplayer_config.yaml`; add explicit targets there as needed:
+
+```yaml
+targets:
+  - name: Sol Ring
+    max_price: 15
+```
+
+Run it from the repository root:
+
+```powershell
+python .\magic_game_scripts\tcgplayer_variant_scanner.py
+python .\magic_game_scripts\tcgplayer_variant_scanner.py --no-review
+python .\magic_game_scripts\tcgplayer_variant_scanner.py "C:\Decks\my_deck.txt"
+python .\magic_game_scripts\tcgplayer_variant_scanner.py --card "Sol Ring"
+python .\magic_game_scripts\tcgplayer_variant_scanner.py --from-cache
+python .\magic_game_scripts\tcgplayer_variant_scanner.py --cheapest
+```
+
+An optional decklist imports its cards as targets. Use `--all-decks` to scan
+every configured and cached Moxfield card; without it, existing deck cards are
+comparison data and the scan focuses on needed cards. Repeat `--card` to limit
+the scan to specific names. `--force` ignores cached search and listing data.
+Interactive review is enabled in a terminal by default; `--no-review` exports
+all matches directly. For a while, choose listing numbers as usual; when you
+want to stop reviewing each card, enter `m` at a card prompt to choose the
+cheapest match for that card and every remaining card that has matches. The
+normal `p` (lower this card's price limit) and `o` (mark owned enough) options
+remain available before switching to that shortcut. Use `--cheapest` to start
+in that mode and automatically choose the cheapest eligible listing for each
+card without per-card prompts; saved target price limits and skip/owned flags
+still apply. The scanner writes its listing cache, review state, CSV
+report and TCGplayer mass-entry list under `tcgplayer_cache`. The interactive
+review lets you select the specific listings you may want to buy; it does not
+put every search result in your cart automatically. When review finishes,
+English picks are collected into TCGplayer Mass Entry links and a text import
+file. Foreign picks are printed separately with product links filtered by
+language, printing and condition because Mass Entry does not preserve their
+language. Use `--open-foreign` to open the saved foreign picks individually in
+your browser. Check each seller, shipping and total before buying.
 
 The cache directories and newly generated output are Git-ignored; back them up
 independently if needed. Generated reports in `mtg_dip_output` are Git-ignored too.

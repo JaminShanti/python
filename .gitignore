@@ -16,4 +16,5 @@ __pycache__/
 /magic_game_scripts/mtg_scanner_cache/
 /magic_game_scripts/meeple_cache/
 /magic_game_scripts/moxfield_cache/
+/magic_game_scripts/tcgplayer_cache/
 /magic_game_scripts/mtg_dip_output/
