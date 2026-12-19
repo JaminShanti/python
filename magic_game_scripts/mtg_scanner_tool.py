@@ -14,11 +14,11 @@ from playwright.sync_api import sync_playwright
 
 if __package__:
     from . import mtg_bracket_rules as bracket_rules
-    from .mtg_deck_changes import build_changes, write_needed_cards
+    from .mtg_deck_changes import build_changes, load_keep_cards, write_needed_cards
     from .mtg_deck_scraper import TopDeckDeckScraper
 else:
     import mtg_bracket_rules as bracket_rules
-    from mtg_deck_changes import build_changes, write_needed_cards
+    from mtg_deck_changes import build_changes, load_keep_cards, write_needed_cards
     from mtg_deck_scraper import TopDeckDeckScraper
 
 
@@ -311,7 +311,9 @@ class MTGDeckScanner:
             return
         try:
             changes = build_changes(
-                recommended_file, decks_dir, auditor=bracket_rules.BracketAuditor(self.cache_dir)
+                recommended_file, decks_dir,
+                load_keep_cards(os.path.join(self.cache_dir, "keep_cards.yaml")),
+                auditor=bracket_rules.BracketAuditor(self.cache_dir),
             )
             needed = write_needed_cards(changes, self.needed_cards_file)
             with open(os.path.join(self.cache_dir, "deck_changes.json"), "w", encoding="utf-8") as f:

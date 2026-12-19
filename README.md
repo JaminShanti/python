@@ -18,6 +18,7 @@ Repo: `git@github.com:JaminShanti/python.git` (branch: `master`)
 
 * Added `magic_game_scripts\review_mighty_meeple.py`, a Mighty Meeple inventory scanner that imports decklists, caches product data, and builds cart links for viable singles.
 * Improved `magic_game_scripts\mtg_scanner_tool.py` with stricter filtering for basic lands, decklist noise, and bracketed card names.
+* Added `magic_game_scripts\tcgplayer_variant_scanner.py` to find foreign language and alternate MTG printings on TCGplayer.
 * Refreshed the repo layout and documentation so the MTG market tools and automation scripts are easier to discover and use.
 * Improved music-part OCR to retry sparse pages and recognize Vocal/Voce labels from the instrument configuration.
 
@@ -46,10 +47,14 @@ Repo: `git@github.com:JaminShanti/python.git` (branch: `master`)
    cd python
    ```
 
-2. **Install dependencies:**
+2. **Install runtime dependencies:**
    ```bash
-   pip install -r requirements.txt
+   pip install gitpython pandas matplotlib plotly kaleido boto3 requests bigsuds PyYAML yfinance numpy tqdm pandas-datareader imgkit ipython paramiko wordcloud yagmail tabulate html2text fbchat playwright beautifulsoup4 PyPDF2 pdf2image pytesseract
+   playwright install chromium
    ```
+
+   The repository has no root `requirements.txt`; `contact_bot/requirements.txt`
+   covers that subproject only.
 
 3. **Install development dependencies (optional, for testing):**
    ```bash
@@ -88,7 +93,8 @@ Repo: `git@github.com:JaminShanti/python.git` (branch: `master`)
 ### Market Monitoring & Hobby Projects
 
 * **`magic_game_scripts\`**: Magic: The Gathering deck analysis, price-dip
-  reports and Mighty Meeple inventory tools. See the [Magic tools README](magic_game_scripts/README.md).
+  reports, Mighty Meeple inventory tools and TCGplayer variant scanning. See
+  the [Magic tools README](magic_game_scripts/README.md).
 
 ### Document Processing
 
