@@ -712,13 +712,13 @@ class TCGplayerVariantScanner:
         """Prompt user for one card. Returns (action, chosen_rows, config_changed)."""
         t_name = card["name"]
         for k, v in (("excluded_conditions", []), ("excluded_terms", []),
-                     ("skip_card", False), ("owned_enough", False)):
+                     ("skip_card", False)):
             card.setdefault(k, v)
         limit = 15
         self._print_card_matches(t_name, rows, limit=limit, status=status)
         extra = "  [a] Show all" if len(rows) > limit else ""
         print(f"\n  [#] Item number(s) (e.g. '1,3')  [m] Cheapest for this + remaining  [n] Skip all  [q] Quit & save{extra}")
-        print("  Rules: [p]rice high  [c]ondition bad  art [w]rong  [s]top asking  [o]wn enough")
+        print("  Rules: [p]rice high  [c]ondition bad  art [w]rong  [s]top asking")
 
         while True:
             c = input("Choice (#/n/q/p/c/w/s/o): ").strip().lower()
@@ -747,9 +747,9 @@ class TCGplayerVariantScanner:
                     card["excluded_terms"].append(term)
                     return "rule", [], True
                 continue
-            if c in ("s", "o"):
-                card["skip_card" if c == "s" else "owned_enough"] = True
-                print("-> Marked to skip/owned.")
+            if c == "s":
+                card["skip_card"] = True
+                print("-> Marked to skip.")
                 return "rule", [], True
             try:
                 ids = [int(x.strip()) for x in c.split(",")]
@@ -834,17 +834,19 @@ class TCGplayerVariantScanner:
                 status = f"[#{reviewed} | Scanned {progress['done']}/{total} | {queued} ready] "
                 if cheapest_remaining:
                     action, chosen, changed = "pick", [card_rows[0]], False
-                    print(f"[Cheapest] {card['name']}: {card_rows[0]['language']} "
-                          f"{card_rows[0]['condition']} {card_rows[0]['printing']} "
-                          f"${card_rows[0]['total_price']:.2f}")
+                    row = card_rows[0]
+                    print(f"[Cheapest] {card['name']} — {row['set_name']} ({row['treatment']}) | "
+                          f"{row['language']} {row['condition']} {row['printing']} | "
+                          f"${row['total_price']:.2f} total")
                 else:
                     action, chosen, changed = self._prompt_card(card, card_rows, status=status)
                     if action == "cheapest_remaining":
                         cheapest_remaining = True
                         action, chosen = "pick", [card_rows[0]]
-                        print(f"[Cheapest] {card['name']}: {card_rows[0]['language']} "
-                              f"{card_rows[0]['condition']} {card_rows[0]['printing']} "
-                              f"${card_rows[0]['total_price']:.2f}; choosing cheapest for remaining matches.")
+                        row = card_rows[0]
+                        print(f"[Cheapest] {card['name']} — {row['set_name']} ({row['treatment']}) | "
+                              f"{row['language']} {row['condition']} {row['printing']} | "
+                              f"${row['total_price']:.2f} total; choosing cheapest for remaining matches.")
                 if changed:
                     save_cfg = True
                     self._save_config()
@@ -905,7 +907,7 @@ class TCGplayerVariantScanner:
         eligible = [
             card for card in self.targets
             if (self.only_names is None or card["name"].lower() in self.only_names)
-            and not (card.get("skip_card") or card.get("owned_enough"))
+            and not card.get("skip_card")
         ]
         if interactive:
             return self._run_interactive(eligible, cheapest_remaining=cheapest_remaining)

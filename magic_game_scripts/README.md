@@ -45,7 +45,7 @@ are available. Separate tournament entries count separately, even for identical
 decklists; player identity is not verified. Each search window reports a
 summary; use `--debug` for individual deck diagnostics. TopDeck listing URLs are cached for
 seven days. It warns if the maximum range still has fewer than 30. The land
-target is the source median limited to 27-31, counting spell/land cards as lands;
+target is the source median limited to 28-31, counting spell/land cards as lands;
 the instant target is calculated from the usable source decks. When too few
 eligible spells are available to fill a 100-card deck without exceeding the
 land target, the scanner warns and leaves the deck incomplete. Older deck caches
@@ -148,7 +148,10 @@ The detector downloads MTGJSON data and checks staples and historical prices.
 Cards in `mtg_scanner_cache\needed_cards.txt` (the recommended cards missing
 from your Moxfield decks) get relaxed thresholds and a `NEEDED` source; the
 report's `For Deck` column names the decks that want each one, using
-`deck_changes.json`.
+`deck_changes.json`. Cards listed as `old card -> replacement` in
+`mtg_scanner_cache\excluded_cards.txt` are also tracked with relaxed thresholds
+and shown as `PRICE_WATCH`. Add `# price watch` to a standalone excluded card to
+track it too; plain standalone exclusions are ignored by price tracking.
 It stores data in `mtg_cache` and writes reports and TCGplayer import lists to
 `mtg_dip_output`, both relative to this directory regardless of the current
 working directory. It can use substantial disk space and network bandwidth.
@@ -218,11 +221,11 @@ Interactive review is enabled in a terminal by default; `--no-review` exports
 all matches directly. For a while, choose listing numbers as usual; when you
 want to stop reviewing each card, enter `m` at a card prompt to choose the
 cheapest match for that card and every remaining card that has matches. The
-normal `p` (lower this card's price limit) and `o` (mark owned enough) options
-remain available before switching to that shortcut. Use `--cheapest` to start
+normal `p` (lower this card's price limit) option remains available before
+switching to that shortcut. Use `--cheapest` to start
 in that mode and automatically choose the cheapest eligible listing for each
-card without per-card prompts; saved target price limits and skip/owned flags
-still apply. The scanner writes its listing cache, review state, CSV
+card without per-card prompts; saved target price limits and skip flags still
+apply. The scanner writes its listing cache, review state, CSV
 report and TCGplayer mass-entry list under `tcgplayer_cache`. The interactive
 review lets you select the specific listings you may want to buy; it does not
 put every search result in your cart automatically. When review finishes,

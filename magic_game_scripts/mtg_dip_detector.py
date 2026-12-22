@@ -1,6 +1,7 @@
 import gzip, json, logging, os, pickle, re
 from datetime import datetime, timedelta
 import numpy as np, pandas as pd, requests
+import yaml
 import warnings
 from pathlib import Path
 from requests.exceptions import RequestsDependencyWarning
@@ -33,6 +34,8 @@ class MTGDipDetector:
         self.min_drop, self.min_set_age = min_drop, min_set_age
         self.min_historical_high = min_historical_high
         self.needed_cards_file = os.path.join(base_dir, 'mtg_scanner_cache', 'needed_cards.txt')
+        self.excluded_cards_file = os.path.join(base_dir, 'mtg_scanner_cache', 'excluded_cards.txt')
+        self.tcgplayer_config_file = os.path.join(base_dir, 'tcgplayer_cache', 'tcgplayer_config.yaml')
         self.session = requests.Session()
         self.session.headers.update(
             {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
@@ -200,6 +203,37 @@ class MTGDipDetector:
             line = line.strip()
             if line:
                 names.add(re.sub(r"^\d+x?\s+", "", line).split(" // ")[0].strip().lower())
+        config_path = Path(self.tcgplayer_config_file)
+        if config_path.exists():
+            try:
+                config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+                owned = {
+                    str(target.get("name", "")).split(" // ")[0].strip().lower()
+                    for target in config.get("targets", [])
+                    if target.get("owned_enough")
+                }
+                names -= owned
+            except (OSError, yaml.YAMLError):
+                pass
+        return names
+
+    def _get_price_watch_cards(self):
+        """Excluded cards without replacements are watched for future price dips."""
+        path = Path(self.excluded_cards_file)
+        if not path.exists():
+            return set()
+        names = set()
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            is_replacement = "->" in line
+            price_marked = "# price watch" in line.lower()
+            if not is_replacement and not price_marked:
+                continue
+            old_name = line.split("->", 1)[0].split("#", 1)[0].strip()
+            if old_name:
+                names.add(old_name.split(" // ")[0].strip().lower())
         return names
 
     def _get_needed_decks(self):
@@ -218,9 +252,12 @@ class MTGDipDetector:
     def get_market_dips(self):
         t16, rec = self._get_staples()
         needed = self._get_needed_cards()
+        price_watch = self._get_price_watch_cards()
         needed_decks = self._get_needed_decks()
         if needed:
             logger.info(f"Watching {len(needed)} needed cards from the scanner with relaxed thresholds.")
+        if price_watch:
+            logger.info(f"Watching {len(price_watch)} excluded high-price cards for future dips.")
 
         ids = self._get_json("https://mtgjson.com/api/v5/AllIdentifiers.json", "AllIdentifiers")
         prices = self._get_json("https://mtgjson.com/api/v5/AllPrices.json", "AllPrices")
@@ -247,8 +284,10 @@ class MTGDipDetector:
         results = []
         for name, printings in tqdm(n_to_p.items(), desc="Analyzing Global Dips"):
             is_needed = name.split(" // ")[0] in needed
-            min_dip = min(self.min_dip, 15.0) if is_needed else self.min_dip
-            min_drop = min(self.min_drop, 0.25) if is_needed else self.min_drop
+            is_price_watch = name.split(" // ")[0] in price_watch
+            is_tracked = is_needed or is_price_watch
+            min_dip = min(self.min_dip, 15.0) if is_tracked else self.min_dip
+            min_drop = min(self.min_drop, 0.25) if is_tracked else self.min_drop
             proc = []
             for p in printings:
                 try:
@@ -263,7 +302,7 @@ class MTGDipDetector:
                     if high > med * 1.8: high = med * 1.15
                     if curr < 1.00 and high > 5.00: continue
                     if curr < 5.00 and high > 25.00: continue
-                    if high < (0.5 if is_needed else self.min_historical_high): continue
+                    if high < (0.5 if is_tracked else self.min_historical_high): continue
 
                     rel = rel_dates.get(p['set'], "2000-01-01")
                     stable = (now_dt - datetime.strptime(rel, "%Y-%m-%d")).days >= self.min_set_age
@@ -298,8 +337,9 @@ class MTGDipDetector:
                     analysis, h_ref, r_set = "Market Drop", p['high'], p['set']
 
                 if analysis and (h_ref - p['curr']) >= min_drop:
-                    src = "NEEDED" if is_needed else (
+                    src = "NEEDED" if is_needed else ("PRICE_WATCH" if is_price_watch else (
                         "edhtop16" if name in t16 else ("edhrec" if name in rec else "Global"))
+                    )
                     results.append({
                         "Card Name": p['name'], "Set": p['set'], "Analysis": analysis,
                         "Source": src, "For Deck": ", ".join(needed_decks.get(name.split(" // ")[0], [])),

@@ -14,11 +14,17 @@ from playwright.sync_api import sync_playwright
 
 if __package__:
     from . import mtg_bracket_rules as bracket_rules
-    from .mtg_deck_changes import build_changes, load_keep_cards, write_needed_cards
+    from .mtg_deck_changes import (
+        build_changes, load_keep_cards, normalize as normalize_card,
+        parse_moxfield_deck, write_needed_cards,
+    )
     from .mtg_deck_scraper import TopDeckDeckScraper
 else:
     import mtg_bracket_rules as bracket_rules
-    from mtg_deck_changes import build_changes, load_keep_cards, write_needed_cards
+    from mtg_deck_changes import (
+        build_changes, load_keep_cards, normalize as normalize_card,
+        parse_moxfield_deck, write_needed_cards,
+    )
     from mtg_deck_scraper import TopDeckDeckScraper
 
 
@@ -72,6 +78,7 @@ class MTGDeckScanner:
         self.topdeck_cache = self._load_cache(self.urls_cache_file, ttl_seconds=7 * 86400)
         self.deck_cache = self._load_cache(self.deck_cache_file)
         self.scryfall_cache = self._load_cache(self.scryfall_cache_file)
+        self._scryfall_cache_dirty = 0
         self.deck_scraper = TopDeckDeckScraper(
             self.deck_cache, self.deck_cache_file, self._save_cache, debug=self.debug
         )
@@ -130,6 +137,9 @@ class MTGDeckScanner:
             with open(self.excluded_file, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    line = line.split("#", 1)[0].strip()
                     if not line:
                         continue
                     if "->" in line:
@@ -146,11 +156,11 @@ class MTGDeckScanner:
         return bracket_rules.apply_game_changer_rules(game_changers, self.rules)
 
     def _is_fast_mana(self, name):
-        return name.split(" // ")[0].strip().lower() in self.rules["fast_mana"]
+        return self.get_scryfall_data(name)[4] == "fastmana"
 
     def _is_card_allowed(self, card, scry_data, commander_name, bracket, gc_count, max_gc, verbose=False):
         """Centralized exclusion and bracket gatekeeper for all card-selection passes."""
-        real_name, _, is_legal, is_gc = scry_data
+        real_name, _, is_legal, is_gc = scry_data[:4]
 
         if (
             card in self.ui_noise
@@ -242,8 +252,22 @@ class MTGDeckScanner:
         return {}
 
     def _save_cache(self, cache_dict, filepath):
-        with open(filepath, "wb") as f:
+        temp_path = filepath + ".tmp"
+        with open(temp_path, "wb") as f:
             pickle.dump(cache_dict, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, filepath)
+
+    def _save_scryfall_cache(self):
+        if self._scryfall_cache_dirty:
+            self._save_cache(self.scryfall_cache, self.scryfall_cache_file)
+            self._scryfall_cache_dirty = 0
+
+    def _mark_scryfall_cache_dirty(self):
+        self._scryfall_cache_dirty += 1
+        if self._scryfall_cache_dirty >= 25:
+            self._save_scryfall_cache()
 
     def _load_snapshots(self):
         try:
@@ -445,31 +469,19 @@ class MTGDeckScanner:
             gcs += bool(data[3])
 
     def get_scryfall_data(self, card_name):
-        real_name, type_line, is_legal, is_gc = self._get_scryfall_data(card_name)
-        # Local rules win over Scryfall, which lags announcements and caches stale flags.
+        real_name, type_line, is_legal, is_gc, category = self._get_scryfall_data(card_name)
+        # Optional local legality overrides win over the Scryfall card record.
         lowered = {real_name.lower(), card_name.lower()}
         if lowered & self.rules["unbanned"]:
             is_legal = True
         if lowered & self.rules["banned"]:
             is_legal = False
         is_gc = bool(lowered & self.game_changers)
-        return real_name, type_line, is_legal, is_gc
+        return real_name, type_line, is_legal, is_gc, category
 
     def _get_scryfall_data(self, card_name):
         if card_name in self.scryfall_cache:
-            cached_data = self.scryfall_cache[card_name]
-            if len(cached_data) == 3:
-                real_name, type_line, is_legal = cached_data
-                is_gc = (
-                    real_name.lower() in self.game_changers
-                    or card_name.lower() in self.game_changers
-                )
-                cached_data = (real_name, type_line, is_legal, is_gc)
-                self.scryfall_cache[card_name] = cached_data
-                self._save_cache(self.scryfall_cache, self.scryfall_cache_file)
-
-            if cached_data[1]:
-                return cached_data
+            return self.scryfall_cache[card_name]
 
         time.sleep(0.1)
 
@@ -505,16 +517,17 @@ class MTGDeckScanner:
                 )
 
                 result = (real_name, type_line, is_legal, is_gc)
+                result += (res_data.get("game_changer_category"),)
                 self.scryfall_cache[card_name] = result
-                self._save_cache(self.scryfall_cache, self.scryfall_cache_file)
+                self._mark_scryfall_cache_dirty()
                 return result
         except Exception:
             pass
 
         is_gc = card_name.lower() in self.game_changers
-        result = (card_name, "", True, is_gc)
+        result = (card_name, "", True, is_gc, None)
         self.scryfall_cache[card_name] = result
-        self._save_cache(self.scryfall_cache, self.scryfall_cache_file)
+        self._mark_scryfall_cache_dirty()
         return result
 
     def categorize_card(self, type_line):
@@ -674,7 +687,7 @@ class MTGDeckScanner:
         median_nonbasics = round(median(deck_nonbasic_counts))
         # A bounded median is a pragmatic compromise, not a proven mana-base model.
         # Revisit with bracket-appropriate mana sources and modal land/spell usage.
-        target_total_lands = max(27, min(31, median_lands))
+        target_total_lands = max(28, min(31, median_lands))
         dynamic_min_instants = round(total_instants_all_decks / valid_deck_count)
         dynamic_max_instants = dynamic_min_instants + 2
 
@@ -830,7 +843,7 @@ class MTGDeckScanner:
                 if cards_removed >= to_cut:
                     break
 
-                real_name, _, _, is_gc = self.get_scryfall_data(card)
+                real_name, _, _, is_gc = self.get_scryfall_data(card)[:4]
                 matched_item = next(
                     (
                         item for item in deck_list["Instant"]
@@ -910,7 +923,7 @@ class MTGDeckScanner:
                 if cards_removed >= instants_to_add:
                     break
 
-                real_name, _, _, is_gc = self.get_scryfall_data(card)
+                real_name, _, _, is_gc = self.get_scryfall_data(card)[:4]
                 for category in self.type_order:
                     if category in ["Land", "Commander", "Instant"]:
                         continue
@@ -951,7 +964,7 @@ class MTGDeckScanner:
                 if cards_removed >= deficit:
                     break
 
-                real_name, _, _, is_gc = self.get_scryfall_data(card)
+                real_name, _, _, is_gc = self.get_scryfall_data(card)[:4]
                 for category in self.type_order:
                     if category in ["Land", "Commander", "Instant"]:
                         continue
@@ -1101,6 +1114,61 @@ class MTGDeckScanner:
         # =====================================================================
         # FINAL CONSOLIDATION PASS
         # =====================================================================
+        # Existing cards on the keep list occupy recommendation slots. Pin them
+        # from the latest Moxfield cache, then make room in the same card type.
+        keep_by_deck = load_keep_cards(os.path.join(self.cache_dir, "keep_cards.yaml"))
+        decks_dir = os.path.join(os.path.dirname(self.cache_dir), "moxfield_cache", "decks")
+        deck_file = None
+        if os.path.isdir(decks_dir):
+            for filename in os.listdir(decks_dir):
+                candidate = os.path.join(decks_dir, filename)
+                if filename.endswith(".txt") and parse_moxfield_deck(candidate)[0] == normalize_card(commander_name):
+                    deck_file = candidate
+                    break
+        if deck_file and os.path.isfile(deck_file):
+            _, current_cards = parse_moxfield_deck(deck_file)
+            keep_names = keep_by_deck.get("*", set()) | keep_by_deck.get(
+                os.path.splitext(os.path.basename(deck_file))[0].lower(), set()
+            )
+            recommended_names = {
+                normalize_card(entry.split(" ", 1)[1].rstrip(" *"))
+                for entries in deck_list.values() for entry in entries
+            }
+            for keep_name, (display_name, count) in current_cards.items():
+                if keep_name not in keep_names or keep_name in recommended_names:
+                    continue
+                scry_data = self.get_scryfall_data(display_name)
+                if not self._is_card_allowed(
+                    display_name, scry_data, commander_name, bracket, gc_count, max_gc
+                ):
+                    continue
+                category = self.categorize_card(scry_data[1])
+                if category not in deck_list or category == "Commander":
+                    continue
+                entry = f"{count} {scry_data[0]}"
+                deck_list[category].append(entry)
+                slots_to_make = count
+                for remove_category in (category, "Creature", "Sorcery", "Artifact", "Enchantment", "Planeswalker", "Instant", "Land"):
+                    if remove_category not in deck_list or remove_category == "Commander":
+                        continue
+                    for candidate in reversed(deck_list[remove_category][:]):
+                        name = candidate.split(" ", 1)[1].rstrip(" *")
+                        if normalize_card(name) in keep_names:
+                            continue
+                        current_quantity = int(candidate.split(" ", 1)[0])
+                        removed = min(slots_to_make, current_quantity)
+                        if removed == current_quantity:
+                            deck_list[remove_category].remove(candidate)
+                        else:
+                            deck_list[remove_category][deck_list[remove_category].index(candidate)] = (
+                                f"{current_quantity - removed} {name}"
+                            )
+                        slots_to_make -= removed
+                        if slots_to_make <= 0:
+                            break
+                    if slots_to_make <= 0:
+                        break
+
         final_land_counts = Counter()
         for land_entry in deck_list["Land"]:
             parts = land_entry.split(" ", 1)
@@ -1112,7 +1180,7 @@ class MTGDeckScanner:
 
         total_cards = sum(int(entry.split(" ", 1)[0]) for entries in deck_list.values() for entry in entries)
         land_count = sum(final_land_counts.values())
-        if total_cards != 100 or not 27 <= land_count <= 31:
+        if total_cards != 100 or not 28 <= land_count <= 31:
             print(
                 f"Warning: Could not build a complete deck within the land range: "
                 f"{total_cards} cards, {land_count} lands."
@@ -1132,6 +1200,7 @@ class MTGDeckScanner:
                 print(f"\n### {category} ({cat_total})")
                 for card_entry in sorted(cards_in_cat, key=lambda x: x.split(" ", 1)[1]):
                     print(card_entry)
+        self._save_scryfall_cache()
 
     def run(self):
         if not self.commander_targets:
