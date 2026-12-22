@@ -1,7 +1,7 @@
 """Commander bracket rules shared by the deck scanner and the deck-changes report.
 
-Rules follow the December 14, 2026 Commander update. Local YAML files layer
-Game Changer changes, legality overrides and the fast-mana list over Scryfall.
+Rules follow the December 14, 2026 Commander update. Local YAML keeps personal
+scanner preferences; Game Changer categories and legality come from Scryfall.
 """
 import os
 import pickle
@@ -38,7 +38,7 @@ def load_commander_rules(cache_dir, filename="commander_rules.yaml"):
     """Load local overrides for Game Changers, legality and fast mana."""
     rules = {
         "gc_add": set(), "gc_remove": set(), "unbanned": set(),
-        "banned": set(), "fast_mana": set(), "avoid_below_4": set(),
+        "banned": set(), "avoid_below_4": set(),
     }
 
     def names(value):
@@ -58,7 +58,6 @@ def load_commander_rules(cache_dir, filename="commander_rules.yaml"):
         rules["gc_remove"] = names(gc.get("remove"))
         rules["unbanned"] = names(data.get("unbanned"))
         rules["banned"] = names(data.get("banned"))
-        rules["fast_mana"] = names(data.get("permanent_fast_mana"))
         rules["avoid_below_4"] = names(data.get("avoid_below_bracket_4"))
         break
     return rules
@@ -82,10 +81,13 @@ class BracketAuditor:
         self.rules = load_commander_rules(cache_dir)
         cached = _load_pickle(os.path.join(cache_dir, "scryfall_game_changers.pkl")) or set()
         self.game_changers = apply_game_changer_rules(cached, self.rules)
+        self.game_changer_categories = _load_pickle(
+            os.path.join(cache_dir, "scryfall_game_changer_categories.pkl")
+        ) or {}
         scryfall = _load_pickle(os.path.join(cache_dir, "scryfall_data.pkl")) or {}
         self.legality = {}
         for name, data in scryfall.items():
-            if len(data) >= 3:
+            if len(data) == 5:
                 self.legality[_key(name)] = data[2]
                 self.legality[_key(data[0])] = data[2]
 
@@ -93,7 +95,7 @@ class BracketAuditor:
         return _key(name) in self.game_changers
 
     def is_fast_mana(self, name):
-        return _key(name) in self.rules["fast_mana"]
+        return self.game_changer_categories.get(_key(name)) == "fastmana"
 
     def is_banned(self, name):
         key = _key(name)
