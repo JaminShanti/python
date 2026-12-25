@@ -15,17 +15,19 @@ from playwright.sync_api import sync_playwright
 if __package__:
     from . import mtg_bracket_rules as bracket_rules
     from .mtg_deck_changes import (
-        build_changes, load_keep_cards, normalize as normalize_card,
+        build_changes, load_card_data, load_keep_cards, normalize as normalize_card,
         parse_moxfield_deck, write_needed_cards,
     )
     from .mtg_deck_scraper import TopDeckDeckScraper
+    from .mtg_interaction import DEFAULT_MIN_INTERACTION, InteractionClassifier
 else:
     import mtg_bracket_rules as bracket_rules
     from mtg_deck_changes import (
-        build_changes, load_keep_cards, normalize as normalize_card,
+        build_changes, load_card_data, load_keep_cards, normalize as normalize_card,
         parse_moxfield_deck, write_needed_cards,
     )
     from mtg_deck_scraper import TopDeckDeckScraper
+    from mtg_interaction import DEFAULT_MIN_INTERACTION, InteractionClassifier
 
 
 class MTGDeckScanner:
@@ -37,11 +39,13 @@ class MTGDeckScanner:
         config_filename="mtg_scanner_config.yaml",
         rules_filename="commander_rules.yaml",
         min_percentage=0.20,
+        min_interaction=DEFAULT_MIN_INTERACTION,
         debug=False,
     ):
         base_cache = os.getenv("CACHE_ROOT", os.path.abspath(os.path.dirname(__file__)))
         self.cache_dir = cache_dir or os.path.join(base_cache, "mtg_scanner_cache")
         self.min_percentage = min_percentage
+        self.min_interaction = min_interaction
         self.debug = debug
 
         os.makedirs(self.cache_dir, exist_ok=True)
@@ -51,9 +55,10 @@ class MTGDeckScanner:
         self.urls_cache_file = os.path.join(self.cache_dir, "topdeck_urls_cache.pkl")
         self.scryfall_cache_file = os.path.join(self.cache_dir, "scryfall_data.pkl")
         self.deck_cache_file = os.path.join(self.cache_dir, "topdeck_deck_data.pkl")
-        self.excluded_file = os.path.join(self.cache_dir, "excluded_cards.txt")
+        self.card_data_file = os.path.join(self.cache_dir, "card_data.yaml")
+        self.excluded_file = self.card_data_file
         self.snapshot_file = os.path.join(self.cache_dir, "decklist_snapshots.json")
-        self.needed_cards_file = os.path.join(self.cache_dir, "needed_cards.txt")
+        self.needed_cards_file = self.card_data_file
 
         self.type_order = [
             "Commander", "Creature", "Artifact", "Enchantment",
@@ -82,6 +87,7 @@ class MTGDeckScanner:
         self.deck_scraper = TopDeckDeckScraper(
             self.deck_cache, self.deck_cache_file, self._save_cache, debug=self.debug
         )
+        self.interaction_classifier = InteractionClassifier(self.cache_dir)
 
     def _debug(self, message):
         if self.debug:
@@ -133,20 +139,18 @@ class MTGDeckScanner:
 
     def _load_exclusions(self):
         exclusions = {}
-        if os.path.exists(self.excluded_file):
-            with open(self.excluded_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    line = line.split("#", 1)[0].strip()
-                    if not line:
-                        continue
-                    if "->" in line:
-                        target, replacement = line.split("->", 1)
-                        exclusions[target.strip().lower()] = replacement.strip()
-                    else:
-                        exclusions[line.lower()] = None
+        for line in load_card_data(self.card_data_file)["excluded_cards"]:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if "->" in line:
+                target, replacement = line.split("->", 1)
+                exclusions[target.strip().lower()] = replacement.strip()
+            else:
+                exclusions[line.lower()] = None
         return exclusions
 
     def _load_commander_rules(self):
@@ -336,7 +340,7 @@ class MTGDeckScanner:
         try:
             changes = build_changes(
                 recommended_file, decks_dir,
-                load_keep_cards(os.path.join(self.cache_dir, "keep_cards.yaml")),
+                load_keep_cards(self.card_data_file),
                 auditor=bracket_rules.BracketAuditor(self.cache_dir),
             )
             needed = write_needed_cards(changes, self.needed_cards_file)
@@ -405,6 +409,75 @@ class MTGDeckScanner:
             return "Instant" in type_line or "Sorcery" in type_line
 
         return sorted(tied, key=is_spell)
+
+    def _card_interaction_roles(self, card_name):
+        classifier = getattr(self, "interaction_classifier", None)
+        if classifier is None:
+            return ()
+        return classifier.classify(card_name)
+
+    def _load_moxfield_keep_context(self, commander_name):
+        """Return ``(keep_names, current_cards)`` for the commander's Moxfield deck cache."""
+        cache_dir = getattr(
+            self, "cache_dir",
+            os.getenv("CACHE_ROOT", os.path.abspath(os.path.dirname(__file__)))
+            + os.sep + "mtg_scanner_cache",
+        )
+        card_data_file = getattr(
+            self, "card_data_file", os.path.join(cache_dir, "card_data.yaml")
+        )
+        keep_by_deck = load_keep_cards(card_data_file)
+        decks_dir = os.path.join(os.path.dirname(cache_dir), "moxfield_cache", "decks")
+        deck_file = None
+        if os.path.isdir(decks_dir):
+            for filename in os.listdir(decks_dir):
+                candidate = os.path.join(decks_dir, filename)
+                if filename.endswith(".txt") and parse_moxfield_deck(candidate)[0] == normalize_card(commander_name):
+                    deck_file = candidate
+                    break
+        if not deck_file or not os.path.isfile(deck_file):
+            return set(), {}
+        _, current_cards = parse_moxfield_deck(deck_file)
+        keep_names = keep_by_deck.get("*", set()) | keep_by_deck.get(
+            os.path.splitext(os.path.basename(deck_file))[0].lower(), set()
+        )
+        return keep_names, current_cards
+
+    def _deck_interaction_summary(self, deck_list):
+        """Return (total_interaction_count, role_counter) across non-Commander cards."""
+        total = 0
+        role_counts = Counter()
+        for category, entries in deck_list.items():
+            if category == "Commander":
+                continue
+            for entry in entries:
+                name = entry.split(" ", 1)[1].rstrip(" *")
+                roles = self._card_interaction_roles(name)
+                if roles:
+                    total += int(entry.split(" ", 1)[0])
+                    role_counts.update(roles)
+        return total, role_counts
+
+    def _ranked_interaction_candidates(self, card_counter, bracket):
+        """Rank interaction cards by popularity, prioritizing cheap stack answers in Brackets 4-5."""
+        classifier = getattr(self, "interaction_classifier", None)
+        candidates = []
+        for card, count in card_counter.items():
+            roles = self._card_interaction_roles(card)
+            if not roles:
+                continue
+            if classifier is not None:
+                slow_wipe, first_tie, second_tie = classifier.backfill_priority(card, bracket)
+            else:
+                slow_wipe, first_tie, second_tie = 0, 0, 0
+            sort_key = (
+                (slow_wipe, -count, first_tie, second_tie, card.lower())
+                if str(bracket) in ("4", "5")
+                else (-count, first_tie, second_tie, card.lower())
+            )
+            candidates.append((sort_key, card, count, roles))
+        candidates.sort(key=lambda item: item[0])
+        return [(card, count, roles) for _, card, count, roles in candidates]
 
     def _resolve_two_card_combos(self, pool, card_counter, commander_name, bracket,
                                  max_gc, target_non_basics, target_spells):
@@ -675,6 +748,20 @@ class MTGDeckScanner:
             for f_card in failed_lookups:
                 self._debug(f"      * {f_card}")
 
+        classifier = getattr(self, "interaction_classifier", None)
+        if classifier is not None:
+            classifier.prefetch(raw_unique_cards)
+        interaction_cards = {
+            card for card in raw_unique_cards if self._card_interaction_roles(card)
+        }
+        deck_interaction_counts = [
+            sum(card in interaction_cards for card in cards)
+            for cards in deck_card_lists
+        ]
+        fallback_interaction = getattr(self, "min_interaction", DEFAULT_MIN_INTERACTION)
+        source_interaction = round(median(deck_interaction_counts)) if interaction_cards else 0
+        target_min_interaction = max(fallback_interaction, source_interaction)
+
         deck_nonbasic_counts = [
             sum(card in nonbasic_land_cards for card in cards)
             for cards in deck_card_lists
@@ -691,9 +778,19 @@ class MTGDeckScanner:
         dynamic_min_instants = round(total_instants_all_decks / valid_deck_count)
         dynamic_max_instants = dynamic_min_instants + 2
 
+        if interaction_cards and source_interaction >= fallback_interaction:
+            interaction_label = f"{target_min_interaction}+ Interaction (source median: {source_interaction})"
+        elif interaction_cards:
+            interaction_label = (
+                f"{target_min_interaction}+ Interaction "
+                f"(source median: {source_interaction}, fallback: {fallback_interaction})"
+            )
+        else:
+            interaction_label = f"{target_min_interaction}+ Interaction (fallback: {fallback_interaction})"
+
         print(
             f"Targeting: {target_total_lands} Lands (source median: {median_lands}) | "
-            f"{dynamic_min_instants}-{dynamic_max_instants} Instants"
+            f"{dynamic_min_instants}-{dynamic_max_instants} Instants | {interaction_label}"
         )
 
         avg_basics = {}
@@ -839,6 +936,7 @@ class MTGDeckScanner:
         if current_instants > dynamic_max_instants:
             to_cut = current_instants - dynamic_max_instants
             cards_removed = 0
+            current_interaction, _ = self._deck_interaction_summary(deck_list)
             for card in reversed(high_consensus_pool):
                 if cards_removed >= to_cut:
                     break
@@ -852,9 +950,14 @@ class MTGDeckScanner:
                     None,
                 )
                 if matched_item:
+                    is_interaction = bool(self._card_interaction_roles(real_name))
+                    if is_interaction and current_interaction <= target_min_interaction:
+                        continue
                     deck_list["Instant"].remove(matched_item)
                     current_count -= 1
                     cards_removed += 1
+                    if is_interaction:
+                        current_interaction -= 1
                     if is_gc:
                         gc_count = max(0, gc_count - 1)
                     print(f"   -> Cut '{card}' (Instant) to meet maximum cap of {dynamic_max_instants}.")
@@ -894,7 +997,10 @@ class MTGDeckScanner:
         current_instants = len(deck_list["Instant"])
         if current_instants < dynamic_min_instants:
             instant_deficit = dynamic_min_instants - current_instants
+            current_interaction, _ = self._deck_interaction_summary(deck_list)
+            interaction_needed = max(0, target_min_interaction - current_interaction)
             next_best_instants = []
+            eligible_instants = []
             for card, _ in self._ranked_cards(card_counter):
                 if (
                     card in high_consensus_pool
@@ -910,39 +1016,53 @@ class MTGDeckScanner:
                         card, scry_data, commander_name, bracket, gc_count, max_gc, verbose=False
                     ):
                         continue
+                    eligible_instants.append((card, scry_data))
 
-                    next_best_instants.append(card)
-                    if scry_data[3]:
-                        gc_count += 1
-                    if len(next_best_instants) == instant_deficit:
-                        break
+            if interaction_needed > 0:
+                eligible_instants.sort(
+                    key=lambda item: (0 if self._card_interaction_roles(item[0]) else 1)
+                )
+
+            for card, scry_data in eligible_instants:
+                if not self._is_card_allowed(
+                    card, scry_data, commander_name, bracket, gc_count, max_gc, verbose=False
+                ):
+                    continue
+                next_best_instants.append(card)
+                if scry_data[3]:
+                    gc_count += 1
+                if len(next_best_instants) == instant_deficit:
+                    break
 
             instants_to_add = len(next_best_instants)
             cards_removed = 0
-            for card in reversed(high_consensus_pool):
-                if cards_removed >= instants_to_add:
-                    break
-
-                real_name, _, _, is_gc = self.get_scryfall_data(card)[:4]
-                for category in self.type_order:
-                    if category in ["Land", "Commander", "Instant"]:
-                        continue
-
-                    matched_item = next(
-                        (
-                            item for item in deck_list[category]
-                            if item.startswith("1 ") and item[2:].rstrip(" *") in (card, real_name)
-                        ),
-                        None,
-                    )
-                    if matched_item:
-                        deck_list[category].remove(matched_item)
-                        current_count -= 1
-                        cards_removed += 1
-                        if is_gc:
-                            gc_count = max(0, gc_count - 1)
-                        print(f"   -> Cut '{card}' for required average Instants.")
+            for allow_interaction_cut in (False, True):
+                for card in reversed(high_consensus_pool):
+                    if cards_removed >= instants_to_add:
                         break
+
+                    real_name, _, _, is_gc = self.get_scryfall_data(card)[:4]
+                    if not allow_interaction_cut and self._card_interaction_roles(real_name):
+                        continue
+                    for category in self.type_order:
+                        if category in ["Land", "Commander", "Instant"]:
+                            continue
+
+                        matched_item = next(
+                            (
+                                item for item in deck_list[category]
+                                if item.startswith("1 ") and item[2:].rstrip(" *") in (card, real_name)
+                            ),
+                            None,
+                        )
+                        if matched_item:
+                            deck_list[category].remove(matched_item)
+                            current_count -= 1
+                            cards_removed += 1
+                            if is_gc:
+                                gc_count = max(0, gc_count - 1)
+                            print(f"   -> Cut '{card}' for required average Instants.")
+                            break
 
             for card in next_best_instants:
                 scry_data = self.get_scryfall_data(card)
@@ -954,36 +1074,172 @@ class MTGDeckScanner:
                 current_count += 1
                 print(f"   -> Added '{card}' (Instant) to meet dynamic average.")
 
+        # Pass 4b: Backfill missing interaction using source popularity (fallback: min_interaction)
+        # Account for allowed Moxfield keep_cards that will be pinned in consolidation so we
+        # don't cut consensus staples (like Urborg) only to exceed the target with kept cards.
+        keep_names_preview, keep_current_cards = self._load_moxfield_keep_context(commander_name)
+        in_deck_preview = {
+            normalize_card(entry.split(" ", 1)[1].rstrip(" *"))
+            for entries in deck_list.values()
+            for entry in entries
+        }
+        queued_keep_interaction = 0
+        for keep_name, (k_display, k_count) in keep_current_cards.items():
+            if keep_name not in keep_names_preview or keep_name in in_deck_preview:
+                continue
+            k_scry = self.get_scryfall_data(k_display)
+            if not self._is_card_allowed(
+                k_display, k_scry, commander_name, bracket, gc_count, max_gc
+            ):
+                continue
+            if self._card_interaction_roles(k_scry[0]) or self._card_interaction_roles(k_display):
+                queued_keep_interaction += k_count
+
+        current_interaction, _ = self._deck_interaction_summary(deck_list)
+        effective_interaction = current_interaction + queued_keep_interaction
+        if effective_interaction < target_min_interaction:
+            fetch_land_names = {
+                "arid mesa", "bloodstained mire", "flooded strand", "marsh flats",
+                "misty rainforest", "polluted delta", "scalding tarn", "verdant catacombs",
+                "windswept heath", "wooded foothills",
+            }
+            fetchable_subtypes = ("Plains", "Island", "Swamp", "Mountain", "Forest")
+            in_deck_names = {
+                normalize_card(entry.split(" ", 1)[1].rstrip(" *"))
+                for category, entries in deck_list.items()
+                for entry in entries
+            }
+
+            def _find_non_interaction_spell_cut():
+                for candidate in reversed(high_consensus_pool):
+                    c_real, _, _, c_gc = self.get_scryfall_data(candidate)[:4]
+                    if self._card_interaction_roles(c_real) or self._card_interaction_roles(candidate):
+                        continue
+                    for category in self.type_order:
+                        if category in ["Land", "Commander"]:
+                            continue
+                        matched_item = next(
+                            (
+                                item for item in deck_list[category]
+                                if item.startswith("1 ") and item[2:].rstrip(" *") in (candidate, c_real)
+                            ),
+                            None,
+                        )
+                        if matched_item:
+                            return candidate, c_real, category, matched_item, c_gc
+                return None
+
+            def _find_utility_land_cut():
+                for entry in reversed(deck_list["Land"]):
+                    parts = entry.split(" ", 1)
+                    if parts[0] != "1":
+                        continue
+                    l_name = parts[1].rstrip(" *")
+                    if l_name.lower() in fetch_land_names:
+                        continue
+                    if self._card_interaction_roles(l_name):
+                        continue
+                    l_type = self.get_scryfall_data(l_name)[1]
+                    if any(re.search(rf"\b{ft}\b", l_type, re.IGNORECASE) for ft in fetchable_subtypes):
+                        continue
+                    return entry, l_name, self.get_scryfall_data(l_name)[3]
+                return None
+
+            for card, _, roles in self._ranked_interaction_candidates(card_counter, bracket):
+                if effective_interaction >= target_min_interaction:
+                    break
+                if (
+                    card in self.ui_noise
+                    or card.lower() == commander_name.lower()
+                    or card.lower() in self.excluded_cards
+                ):
+                    continue
+                scry_data = self.get_scryfall_data(card)
+                real_name, type_line, _, is_gc = scry_data[:4]
+                if (
+                    normalize_card(card) in in_deck_names
+                    or normalize_card(real_name) in in_deck_names
+                ):
+                    continue
+                if not self._is_card_allowed(
+                    card, scry_data, commander_name, bracket, gc_count, max_gc, verbose=False
+                ):
+                    continue
+
+                cat = self.categorize_card(type_line)
+                if cat == "Land":
+                    land_cut = _find_utility_land_cut()
+                    if not land_cut:
+                        continue
+                    cut_entry, cut_name, cut_is_gc = land_cut
+                    deck_list["Land"].remove(cut_entry)
+                    in_deck_names.discard(normalize_card(cut_name))
+                    if cut_is_gc:
+                        gc_count = max(0, gc_count - 1)
+                    print(
+                        f"   -> Cut '{cut_name}' (Utility Land) for interaction target "
+                        f"({target_min_interaction})."
+                    )
+                else:
+                    spell_cut = _find_non_interaction_spell_cut()
+                    if not spell_cut:
+                        break
+                    cut_card, cut_real, cut_cat, cut_item, cut_is_gc = spell_cut
+                    deck_list[cut_cat].remove(cut_item)
+                    in_deck_names.discard(normalize_card(cut_card))
+                    in_deck_names.discard(normalize_card(cut_real))
+                    if cut_is_gc:
+                        gc_count = max(0, gc_count - 1)
+                    print(
+                        f"   -> Cut '{cut_card}' for interaction target "
+                        f"({target_min_interaction})."
+                    )
+
+                display_name = f"{real_name} *" if (show_gc_marker and is_gc) else real_name
+                deck_list[cat].append(f"1 {display_name}")
+                in_deck_names.add(normalize_card(card))
+                in_deck_names.add(normalize_card(real_name))
+                if is_gc:
+                    gc_count += 1
+                effective_interaction += 1
+                print(
+                    f"   -> Added '{real_name}' ({cat}, {', '.join(roles)}) "
+                    f"to meet interaction target ({target_min_interaction})."
+                )
+
         # Pass 5: Ensure the target land slots remain available
         current_lands = len(deck_list["Land"])
         slots_remaining = 100 - current_count
         if (current_lands + slots_remaining) < target_total_lands:
             deficit = target_total_lands - (current_lands + slots_remaining)
             cards_removed = 0
-            for card in reversed(high_consensus_pool):
-                if cards_removed >= deficit:
-                    break
-
-                real_name, _, _, is_gc = self.get_scryfall_data(card)[:4]
-                for category in self.type_order:
-                    if category in ["Land", "Commander", "Instant"]:
-                        continue
-                    matched_item = next(
-                        (
-                            item for item in deck_list[category]
-                            if item.startswith("1 ") and item[2:].rstrip(" *") in (card, real_name)
-                        ),
-                        None,
-                    )
-                    if matched_item:
-                        deck_list[category].remove(matched_item)
-                        current_count -= 1
-                        slots_remaining += 1
-                        cards_removed += 1
-                        if is_gc:
-                            gc_count = max(0, gc_count - 1)
-                        print(f"   -> Cut '{card}' for required land target.")
+            for allow_interaction_cut in (False, True):
+                for card in reversed(high_consensus_pool):
+                    if cards_removed >= deficit:
                         break
+
+                    real_name, _, _, is_gc = self.get_scryfall_data(card)[:4]
+                    if not allow_interaction_cut and self._card_interaction_roles(real_name):
+                        continue
+                    for category in self.type_order:
+                        if category in ["Land", "Commander", "Instant"]:
+                            continue
+                        matched_item = next(
+                            (
+                                item for item in deck_list[category]
+                                if item.startswith("1 ") and item[2:].rstrip(" *") in (card, real_name)
+                            ),
+                            None,
+                        )
+                        if matched_item:
+                            deck_list[category].remove(matched_item)
+                            current_count -= 1
+                            slots_remaining += 1
+                            cards_removed += 1
+                            if is_gc:
+                                gc_count = max(0, gc_count - 1)
+                            print(f"   -> Cut '{card}' for required land target.")
+                            break
 
         # =====================================================================
         # BASIC LAND INJECTION
@@ -1081,6 +1337,8 @@ class MTGDeckScanner:
                         replaceable_lands.append(land_name)
 
             replaceable_lands.reverse()
+            # Cut non-interaction utility lands before interaction lands (e.g. channel/MDFC lands).
+            replaceable_lands.sort(key=lambda l_name: bool(self._card_interaction_roles(l_name)))
 
             for ft, def_val in list(deficits.items()):
                 while def_val > 0 and replaceable_lands:
@@ -1116,20 +1374,8 @@ class MTGDeckScanner:
         # =====================================================================
         # Existing cards on the keep list occupy recommendation slots. Pin them
         # from the latest Moxfield cache, then make room in the same card type.
-        keep_by_deck = load_keep_cards(os.path.join(self.cache_dir, "keep_cards.yaml"))
-        decks_dir = os.path.join(os.path.dirname(self.cache_dir), "moxfield_cache", "decks")
-        deck_file = None
-        if os.path.isdir(decks_dir):
-            for filename in os.listdir(decks_dir):
-                candidate = os.path.join(decks_dir, filename)
-                if filename.endswith(".txt") and parse_moxfield_deck(candidate)[0] == normalize_card(commander_name):
-                    deck_file = candidate
-                    break
-        if deck_file and os.path.isfile(deck_file):
-            _, current_cards = parse_moxfield_deck(deck_file)
-            keep_names = keep_by_deck.get("*", set()) | keep_by_deck.get(
-                os.path.splitext(os.path.basename(deck_file))[0].lower(), set()
-            )
+        keep_names, current_cards = self._load_moxfield_keep_context(commander_name)
+        if current_cards:
             recommended_names = {
                 normalize_card(entry.split(" ", 1)[1].rstrip(" *"))
                 for entries in deck_list.values() for entry in entries
@@ -1147,13 +1393,34 @@ class MTGDeckScanner:
                     continue
                 entry = f"{count} {scry_data[0]}"
                 deck_list[category].append(entry)
+                recommended_names.add(keep_name)
+                recommended_names.add(normalize_card(scry_data[0]))
                 slots_to_make = count
-                for remove_category in (category, "Creature", "Sorcery", "Artifact", "Enchantment", "Planeswalker", "Instant", "Land"):
+                non_land_order = tuple(dict.fromkeys(
+                    (c for c in (category, "Creature", "Sorcery", "Artifact", "Enchantment", "Planeswalker", "Instant") if c != "Land" and c != "Commander")
+                ))
+                if category == "Land":
+                    removal_passes = (
+                        (("Land", False), ("Land", True))
+                        + tuple((c, False) for c in non_land_order)
+                        + tuple((c, True) for c in non_land_order)
+                    )
+                else:
+                    # Exhaust non-land categories (non-interaction, then interaction)
+                    # before ever cutting a land slot.
+                    removal_passes = (
+                        tuple((c, False) for c in non_land_order)
+                        + tuple((c, True) for c in non_land_order)
+                        + (("Land", False), ("Land", True))
+                    )
+                for remove_category, allow_interaction_cut in removal_passes:
                     if remove_category not in deck_list or remove_category == "Commander":
                         continue
                     for candidate in reversed(deck_list[remove_category][:]):
                         name = candidate.split(" ", 1)[1].rstrip(" *")
                         if normalize_card(name) in keep_names:
+                            continue
+                        if not allow_interaction_cut and self._card_interaction_roles(name):
                             continue
                         current_quantity = int(candidate.split(" ", 1)[0])
                         removed = min(slots_to_make, current_quantity)
@@ -1187,6 +1454,11 @@ class MTGDeckScanner:
             )
 
         print(f"\n\n### {commander_name} Meta Optimized Decklist")
+        final_interaction, role_counts = self._deck_interaction_summary(deck_list)
+        if final_interaction or interaction_cards:
+            breakdown = ", ".join(f"{role}: {cnt}" for role, cnt in sorted(role_counts.items()))
+            suffix = f" ({breakdown})" if breakdown else ""
+            print(f"Interaction: {final_interaction}/{target_min_interaction} target{suffix}")
         new_cards = self._find_new_cards(f"{commander_name}|{bracket}", deck_list)
         self._save_recommended_deck(commander_name, bracket, deck_list)
         if new_cards:

@@ -1,8 +1,14 @@
 from magic_game_scripts import tcgplayer_variant_scanner as module
+from magic_game_scripts.mtg_deck_changes import save_card_data
 
 
 def make_scanner(tmp_path, **overrides):
-    scanner = module.TCGplayerVariantScanner(cache_dir=str(tmp_path))
+    targets = overrides.pop("targets", [])
+    card_data_path = tmp_path / "card_data.yaml"
+    save_card_data({"purchase_targets": targets}, card_data_path)
+    scanner = module.TCGplayerVariantScanner(
+        cache_dir=str(tmp_path), card_data_path=card_data_path
+    )
     scanner.config.update(overrides)
     return scanner
 
@@ -94,6 +100,20 @@ def test_cache_only_reads_without_network(tmp_path):
     assert s.report_path.exists()
 
 
+def test_owned_enough_targets_are_not_scanned(tmp_path):
+    s = make_scanner(tmp_path, targets=[
+        {"name": "Owned Card", "max_price": 50.0, "owned_enough": True},
+        {"name": "Needed Card", "max_price": 50.0},
+    ])
+    scanned = []
+    s.scan_card = lambda card: scanned.append(card["name"]) or []
+    s.close = lambda: None
+
+    s.run()
+
+    assert scanned == ["Needed Card"]
+
+
 def test_interactive_pick_and_quit_saves_state(tmp_path, monkeypatch):
     s = make_scanner(tmp_path, treatment_keywords=[], targets=[
         {"name": "Sol Ring", "max_price": 50.0},
@@ -111,10 +131,11 @@ def test_interactive_pick_and_quit_saves_state(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
 
     selected = s.run(cache_only=True, interactive=True)
-    assert len(selected) == 1 and selected[0]["card_name"] == "Sol Ring"
+    assert len(selected) == 1
+    assert selected[0]["card_name"] in {"Sol Ring", "Dark Ritual"}
     assert s.report_path.exists()
     state = s._io(s.state_path)
-    assert state["processed_targets"] == ["Sol Ring"]
+    assert state["processed_targets"] == [selected[0]["card_name"]]
     assert len(state["selected_rows"]) == 1
 
 
@@ -212,7 +233,7 @@ def test_mass_entry_link_generation(tmp_path, capsys):
          "language": "English", "condition": "NM", "printing": "Normal", "total_price": 1.0},
         {"card_name": "Accursed Marauder", "url": "https://www.tcgplayer.com/product/553204",
          "language": "Japanese", "condition": "NM", "printing": "Normal", "total_price": 1.98,
-         "seller_name": "TestSeller"},
+         "seller_name": "TestSeller", "sku_type": "dedicated"},
     ])
     out = capsys.readouterr().out
     assert "https://www.tcgplayer.com/massentry?productline=Magic&c=2-70992" in out

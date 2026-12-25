@@ -38,7 +38,7 @@ def load_commander_rules(cache_dir, filename="commander_rules.yaml"):
     """Load local overrides for Game Changers, legality and fast mana."""
     rules = {
         "gc_add": set(), "gc_remove": set(), "unbanned": set(),
-        "banned": set(), "avoid_below_4": set(),
+        "banned": set(), "avoid_below_4": set(), "permanent_fast_mana": set(),
     }
 
     def names(value):
@@ -59,6 +59,7 @@ def load_commander_rules(cache_dir, filename="commander_rules.yaml"):
         rules["unbanned"] = names(data.get("unbanned"))
         rules["banned"] = names(data.get("banned"))
         rules["avoid_below_4"] = names(data.get("avoid_below_bracket_4"))
+        rules["permanent_fast_mana"] = names(data.get("permanent_fast_mana"))
         break
     return rules
 
@@ -95,7 +96,9 @@ class BracketAuditor:
         return _key(name) in self.game_changers
 
     def is_fast_mana(self, name):
-        return self.game_changer_categories.get(_key(name)) == "fastmana"
+        key = _key(name)
+        return key in self.rules["permanent_fast_mana"] or \
+            self.game_changer_categories.get(key) == "fastmana"
 
     def is_banned(self, name):
         key = _key(name)

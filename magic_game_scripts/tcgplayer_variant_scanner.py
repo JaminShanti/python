@@ -17,6 +17,11 @@ from urllib.parse import quote, urlencode
 import requests
 import yaml
 
+if __package__:
+    from .mtg_deck_changes import CARD_DATA_PATH, load_needed_cards, load_purchase_targets, save_purchase_targets
+else:
+    from mtg_deck_changes import CARD_DATA_PATH, load_needed_cards, load_purchase_targets, save_purchase_targets
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
@@ -64,15 +69,16 @@ DEFAULT_CONFIG = {
         "Oversized",
     ],
     "max_total_price": 50.0,
-    "targets": [],
 }
 
 
 class TCGplayerVariantScanner:
-    def __init__(self, cache_dir="tcgplayer_cache", cfg="tcgplayer_config.yaml", debug=False):
+    def __init__(self, cache_dir="tcgplayer_cache", cfg="tcgplayer_config.yaml", debug=False,
+                 purchase_targets_path=None, card_data_path=None):
         self.cdir = Path(__file__).parent / cache_dir
         self.cdir.mkdir(exist_ok=True)
         self.cfg_path = self.cdir / cfg
+        self.card_data_path = Path(card_data_path or purchase_targets_path or CARD_DATA_PATH)
         self.cache_path = self.cdir / "tcgplayer_listings_cache.json"
         self.state_path = self.cdir / "tcgplayer_eval_state.json"
         self.report_path = self.cdir / "tcgplayer_variant_report.csv"
@@ -91,8 +97,8 @@ class TCGplayerVariantScanner:
         })
 
         self.config = self._load_config()
-        self.targets = self.config.get("targets") or []
-        self.config["targets"] = self.targets
+        self.targets = load_purchase_targets(self.card_data_path)
+        self.needed_cards = load_needed_cards(self.card_data_path)
         self.deck_printings = defaultdict(list)
         self.needed_decks = defaultdict(list)
         self.only_names = None
@@ -106,15 +112,17 @@ class TCGplayerVariantScanner:
     # ---------- config / cache ----------
     def _load_config(self):
         if not self.cfg_path.exists():
-            self.cfg_path.write_text(yaml.dump(DEFAULT_CONFIG, default_flow_style=False))
-            return dict(DEFAULT_CONFIG)
-        loaded = yaml.safe_load(self.cfg_path.read_text()) or {}
+            loaded = {}
+            self.cfg_path.write_text(yaml.safe_dump(DEFAULT_CONFIG, sort_keys=False), encoding="utf-8")
+        else:
+            loaded = yaml.safe_load(self.cfg_path.read_text(encoding="utf-8")) or {}
         config = {**DEFAULT_CONFIG, **loaded}
         # These are safety exclusions, so an older config with a shorter list
         # must not silently re-enable these products after an upgrade.
         config["excluded_set_terms"] = list(dict.fromkeys(
             [*DEFAULT_CONFIG["excluded_set_terms"], *(loaded.get("excluded_set_terms") or [])]
         ))
+        config.pop("targets", None)
         return config
 
     def _io(self, path: Path, write_data=None, default=None):
@@ -169,10 +177,13 @@ class TCGplayerVariantScanner:
         return label + {"foil": " foil", "etched": " etched"}.get(card["finish"], "")
 
     def import_decklist(self, filepath, default_max=50.0):
-        try:
-            lines = Path(filepath).read_text(encoding="utf-8").splitlines()
-        except FileNotFoundError:
-            return print(f"Could not find decklist file: {filepath}")
+        if isinstance(filepath, (list, tuple)):
+            lines = filepath
+        else:
+            try:
+                lines = Path(filepath).read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                return print(f"Could not find decklist file: {filepath}")
 
         existing = {t["name"].lower() for t in self.targets}
         added = 0
@@ -194,7 +205,7 @@ class TCGplayerVariantScanner:
                     existing.add(c_name.lower())
                     added += 1
         if added:
-            self.cfg_path.write_text(yaml.dump(self.config, default_flow_style=False))
+            self._save_config()
             print(f"\n[+] Imported {added} new cards from '{filepath}'! (Default max price: ${default_max:.2f})")
 
     def _cfg_list(self, key):
@@ -687,7 +698,9 @@ class TCGplayerVariantScanner:
         return len(foreign_rows)
 
     def _save_config(self):
-        self.cfg_path.write_text(yaml.dump(self.config, default_flow_style=False))
+        save_purchase_targets(self.targets, self.card_data_path)
+        config = {key: value for key, value in self.config.items() if key != "targets"}
+        self.cfg_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
     def _print_card_matches(self, t_name, rows, limit=None, status=""):
         shown = rows if limit is None else rows[:limit]
@@ -897,7 +910,7 @@ class TCGplayerVariantScanner:
             print("  1. Import a Decklist Text File:")
             print("     python magic_game_scripts\\tcgplayer_variant_scanner.py my_deck.txt\n")
             print("  2. Manual Configuration:")
-            print(f"     Add targets directly to '{self.cfg_path}'")
+            print(f"     Add targets directly to '{self.purchase_targets_path}'")
             print("=" * 60 + "\n")
             return []
 
@@ -908,6 +921,7 @@ class TCGplayerVariantScanner:
             card for card in self.targets
             if (self.only_names is None or card["name"].lower() in self.only_names)
             and not card.get("skip_card")
+            and not card.get("owned_enough")
         ]
         if interactive:
             return self._run_interactive(eligible, cheapest_remaining=cheapest_remaining)
@@ -964,9 +978,8 @@ def main(argv=None):
     if args.decklist:
         scanner.import_decklist(args.decklist)
     else:
-        needed = Path(__file__).parent / "mtg_scanner_cache" / "needed_cards.txt"
-        if needed.exists():
-            scanner.import_decklist(needed)
+        if scanner.needed_cards:
+            scanner.import_decklist([f"1 {name}" for name in scanner.needed_cards])
         scanner.load_needed_decks()
         if not args.all_decks:
             scanner.only_names = set(scanner.needed_decks)

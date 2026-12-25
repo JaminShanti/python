@@ -5,6 +5,10 @@ import yaml
 import warnings
 from pathlib import Path
 from requests.exceptions import RequestsDependencyWarning
+if __package__:
+    from .mtg_deck_changes import load_card_data
+else:
+    from mtg_deck_changes import load_card_data
 warnings.filterwarnings("ignore", category=RequestsDependencyWarning)
 from bs4 import BeautifulSoup
 from tqdm import tqdm
@@ -33,9 +37,7 @@ class MTGDipDetector:
         self.high_window, self.min_dip = high_window, min_dip
         self.min_drop, self.min_set_age = min_drop, min_set_age
         self.min_historical_high = min_historical_high
-        self.needed_cards_file = os.path.join(base_dir, 'mtg_scanner_cache', 'needed_cards.txt')
-        self.excluded_cards_file = os.path.join(base_dir, 'mtg_scanner_cache', 'excluded_cards.txt')
-        self.tcgplayer_config_file = os.path.join(base_dir, 'tcgplayer_cache', 'tcgplayer_config.yaml')
+        self.card_data_file = os.path.join(base_dir, 'mtg_scanner_cache', 'card_data.yaml')
         self.session = requests.Session()
         self.session.headers.update(
             {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
@@ -195,35 +197,27 @@ class MTGDipDetector:
         logger.info(f"Report saved: {png_f}")
 
     def _get_needed_cards(self):
-        path = Path(self.needed_cards_file)
-        if not path.exists():
+        try:
+            data = load_card_data(self.card_data_file)
+            names = {
+                str(card).split(" // ")[0].strip().lower()
+                for card in data["needed_cards"]
+                if str(card).strip()
+            }
+            owned = {
+                str(target.get("name", "")).split(" // ")[0].strip().lower()
+                for target in data["purchase_targets"]
+                if target.get("owned_enough")
+            }
+            names -= owned
+        except (OSError, yaml.YAMLError):
             return set()
-        names = set()
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                names.add(re.sub(r"^\d+x?\s+", "", line).split(" // ")[0].strip().lower())
-        config_path = Path(self.tcgplayer_config_file)
-        if config_path.exists():
-            try:
-                config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-                owned = {
-                    str(target.get("name", "")).split(" // ")[0].strip().lower()
-                    for target in config.get("targets", [])
-                    if target.get("owned_enough")
-                }
-                names -= owned
-            except (OSError, yaml.YAMLError):
-                pass
         return names
 
     def _get_price_watch_cards(self):
         """Excluded cards without replacements are watched for future price dips."""
-        path = Path(self.excluded_cards_file)
-        if not path.exists():
-            return set()
         names = set()
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in load_card_data(self.card_data_file)["excluded_cards"]:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -238,7 +232,7 @@ class MTGDipDetector:
 
     def _get_needed_decks(self):
         """Map needed card names to the decks that want them, from the scanner's change report."""
-        path = Path(self.needed_cards_file).with_name("deck_changes.json")
+        path = Path(self.card_data_file).with_name("deck_changes.json")
         decks = {}
         try:
             changes = json.loads(path.read_text(encoding="utf-8"))
