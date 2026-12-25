@@ -12,6 +12,7 @@ import re
 import unicodedata
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 
 import yaml
 
@@ -19,6 +20,207 @@ try:
     from .mtg_bracket_rules import DEFAULT_BRACKET, BracketAuditor
 except ImportError:
     from mtg_bracket_rules import DEFAULT_BRACKET, BracketAuditor
+
+SCRIPT_DIR = Path(__file__).parent
+CARD_DATA_PATH = SCRIPT_DIR / "mtg_scanner_cache" / "card_data.yaml"
+LEGACY_DATA_PATHS = {
+    "keep_cards": SCRIPT_DIR / "mtg_scanner_cache" / "keep_cards.yaml",
+    "excluded_cards": SCRIPT_DIR / "mtg_scanner_cache" / "excluded_cards.txt",
+    "needed_cards": SCRIPT_DIR / "mtg_scanner_cache" / "needed_cards.txt",
+    "purchase_targets": SCRIPT_DIR / "mtg_scanner_cache" / "purchase_targets.yaml",
+    "target_configs": (
+        SCRIPT_DIR / "tcgplayer_cache" / "tcgplayer_config.yaml",
+        SCRIPT_DIR / "meeple_cache" / "meeple_config.yaml",
+    ),
+}
+
+
+def _default_data():
+    return {
+        "keep_cards": {"all": [], "decks": {}},
+        "excluded_cards": [],
+        "needed_cards": [],
+        "purchase_targets": [],
+    }
+
+
+def _as_list(value):
+    if value is None:
+        return []
+    return list(value) if isinstance(value, (list, tuple, set)) else [value]
+
+
+def _normalize_target(target):
+    normalized = dict(target)
+    normalized["name"] = str(normalized.get("name", "")).strip()
+    normalized["max_price"] = float(normalized.get("max_price", 50.0))
+    for field in ("excluded_conditions", "excluded_terms"):
+        normalized[field] = _as_list(normalized.get(field))
+    normalized.setdefault("skip_card", False)
+    normalized.setdefault("owned_enough", False)
+    return normalized
+
+
+def _merge_targets(target_lists):
+    by_name = {}
+    for targets in target_lists:
+        for target in targets or []:
+            if not isinstance(target, dict) or not target.get("name"):
+                continue
+            incoming = _normalize_target(target)
+            key = incoming["name"].casefold()
+            if key not in by_name:
+                by_name[key] = incoming
+                continue
+
+            current = by_name[key]
+            current["max_price"] = min(current["max_price"], incoming["max_price"])
+            current["skip_card"] = bool(current["skip_card"] or incoming["skip_card"])
+            current["owned_enough"] = bool(current["owned_enough"] or incoming["owned_enough"])
+            for field in ("excluded_conditions", "excluded_terms"):
+                values = current[field]
+                existing = {str(value).casefold() for value in values}
+                for value in incoming[field]:
+                    if str(value).casefold() not in existing:
+                        values.append(value)
+                        existing.add(str(value).casefold())
+            for field, value in incoming.items():
+                if field not in current:
+                    current[field] = value
+
+    return sorted(by_name.values(), key=lambda target: target["name"].casefold())
+
+
+def _normalize_needed_cards(cards):
+    by_name = {}
+    for card in _as_list(cards):
+        name = re.sub(r"^\d+x?\s+", "", str(card).strip(), flags=re.IGNORECASE).strip()
+        if name:
+            by_name.setdefault(name.casefold(), name)
+    return sorted(by_name.values(), key=str.casefold)
+
+
+def _normalize_data(data):
+    normalized = _default_data()
+    if not isinstance(data, dict):
+        return normalized
+
+    keep = data.get("keep_cards") or {}
+    if isinstance(keep, dict):
+        normalized["keep_cards"] = {
+            "all": [str(name) for name in _as_list(keep.get("all"))],
+            "decks": {
+                str(deck): [str(name) for name in _as_list(names)]
+                for deck, names in (keep.get("decks") or {}).items()
+            },
+        }
+    normalized["excluded_cards"] = [str(line).strip() for line in _as_list(data.get("excluded_cards"))
+                                    if str(line).strip()]
+    normalized["needed_cards"] = _normalize_needed_cards(data.get("needed_cards"))
+    normalized["purchase_targets"] = _merge_targets([data.get("purchase_targets")])
+    owned_enough = {
+        target["name"].casefold()
+        for target in normalized["purchase_targets"]
+        if target["owned_enough"]
+    }
+    normalized["needed_cards"] = [
+        name for name in normalized["needed_cards"] if name.casefold() not in owned_enough
+    ]
+    return normalized
+
+
+def _read_yaml(path):
+    path = Path(path)
+    if not path.exists():
+        return None
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def _read_legacy_data(legacy_paths):
+    data = _default_data()
+    keep = _read_yaml(legacy_paths.get("keep_cards")) if legacy_paths.get("keep_cards") else None
+    if isinstance(keep, dict):
+        data["keep_cards"] = {"all": keep.get("all") or [], "decks": keep.get("decks") or {}}
+
+    excluded_path = legacy_paths.get("excluded_cards")
+    if excluded_path and Path(excluded_path).exists():
+        data["excluded_cards"] = [
+            line.strip() for line in Path(excluded_path).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+
+    needed_path = legacy_paths.get("needed_cards")
+    if needed_path and Path(needed_path).exists():
+        data["needed_cards"] = _normalize_needed_cards(
+            Path(needed_path).read_text(encoding="utf-8").splitlines()
+        )
+
+    target_lists = []
+    targets_path = legacy_paths.get("purchase_targets")
+    if targets_path:
+        config = _read_yaml(targets_path) or {}
+        target_lists.append(config.get("purchase_targets", config.get("targets", [])))
+    for config_path in legacy_paths.get("target_configs", ()):
+        config = _read_yaml(config_path) or {}
+        target_lists.append(config.get("targets", []))
+    data["purchase_targets"] = _merge_targets(target_lists)
+    return _normalize_data(data)
+
+
+def _remove_legacy_targets(path):
+    config = _read_yaml(path)
+    if config is None or "targets" not in config:
+        return
+    config.pop("targets")
+    Path(path).write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+def save_card_data(data, path=CARD_DATA_PATH):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = _normalize_data(data)
+    path.write_text(yaml.safe_dump(normalized, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return normalized
+
+
+def load_card_data(path=CARD_DATA_PATH, legacy_paths=None):
+    path = Path(path)
+    if legacy_paths is None:
+        legacy_paths = LEGACY_DATA_PATHS if path.resolve() == CARD_DATA_PATH.resolve() else {}
+
+    if path.exists():
+        return _normalize_data(_read_yaml(path))
+
+    data = _read_legacy_data(legacy_paths)
+    save_card_data(data, path)
+    for config_path in legacy_paths.get("target_configs", ()):
+        _remove_legacy_targets(config_path)
+    return data
+
+
+def load_excluded_cards(path=CARD_DATA_PATH):
+    return load_card_data(path)["excluded_cards"]
+
+
+def load_needed_cards(path=CARD_DATA_PATH):
+    return load_card_data(path)["needed_cards"]
+
+
+def save_needed_cards(cards, path=CARD_DATA_PATH):
+    data = load_card_data(path)
+    data["needed_cards"] = _normalize_needed_cards(cards)
+    return save_card_data(data, path)["needed_cards"]
+
+
+def load_purchase_targets(path=CARD_DATA_PATH):
+    return load_card_data(path)["purchase_targets"]
+
+
+def save_purchase_targets(targets, path=CARD_DATA_PATH):
+    data = load_card_data(path)
+    data["purchase_targets"] = _merge_targets([targets])
+    return save_card_data(data, path)["purchase_targets"]
+
 
 BASICS = {"plains", "island", "swamp", "mountain", "forest", "wastes"}
 PRINTING_SUFFIX = re.compile(r"\s+\([A-Za-z0-9]+\)\s+\S+(\s+\*[FE]\*)?$")
@@ -78,11 +280,13 @@ def recommended_cards(deck):
 
 
 def load_keep_cards(path):
-    """Read keep_cards.yaml: `all` applies to every deck, `decks` maps a deck file name to a list."""
+    """Read shared keep-card data: `all` applies to every deck, `decks` maps deck names to lists."""
     if not os.path.exists(path):
         return {}
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
+    if "keep_cards" in data:
+        data = data["keep_cards"] or {}
     keep = {"*": {normalize(n) for n in data.get("all") or []}}
     for deck, names in (data.get("decks") or {}).items():
         keep[str(deck).lower()] = {normalize(n) for n in names or []}
@@ -149,9 +353,7 @@ def build_changes(recommended_file, decks_dir, keep_cards=None, auditor=None):
 
 def write_needed_cards(changes, needed_file):
     needed = sorted({name for c in changes.values() for name in c.get("add", [])}, key=str.lower)
-    with open(needed_file, "w", encoding="utf-8") as f:
-        f.writelines(f"1 {name}\n" for name in needed)
-    return needed
+    return save_needed_cards(needed, needed_file)
 
 
 def print_changes(changes):
@@ -191,10 +393,10 @@ def main(argv=None, base_dir=None):
     changes = build_changes(
         recommended_file,
         os.path.join(base_dir, "moxfield_cache", "decks"),
-        load_keep_cards(os.path.join(scanner_cache, "keep_cards.yaml")),
+        load_keep_cards(os.path.join(scanner_cache, "card_data.yaml")),
         BracketAuditor(scanner_cache),
     )
-    needed = write_needed_cards(changes, os.path.join(scanner_cache, "needed_cards.txt"))
+    needed = write_needed_cards(changes, os.path.join(scanner_cache, "card_data.yaml"))
     with open(os.path.join(scanner_cache, "deck_changes.json"), "w", encoding="utf-8") as f:
         json.dump(changes, f, indent=2, ensure_ascii=False)
 
@@ -203,7 +405,7 @@ def main(argv=None, base_dir=None):
         if not args.deck or args.deck.lower() in commander.lower()
     }
     print_changes(shown)
-    print(f"\n{len(needed)} cards missing from Moxfield decks written to needed_cards.txt.")
+    print(f"\n{len(needed)} cards missing from Moxfield decks written to card_data.yaml.")
     if any(c.get("moxfield_older_than_scan") for c in changes.values()):
         print("Moxfield cache predates the latest scan for some decks; edits made on Moxfield "
               "only appear after running moxfield_deck_downloader.py.")

@@ -1,6 +1,7 @@
 import json
 
 import magic_game_scripts.mtg_deck_changes as module
+import yaml
 
 
 def write_fixture(base):
@@ -43,14 +44,38 @@ def test_build_changes_reports_adds_cuts_and_basics(tmp_path):
 
 def test_main_rewrites_needed_cards_from_missing_cards(tmp_path, capsys):
     write_fixture(tmp_path)
-    needed = tmp_path / "mtg_scanner_cache" / "needed_cards.txt"
-    needed.write_text("1 Stale Card\n", encoding="utf-8")
+    card_data = tmp_path / "mtg_scanner_cache" / "card_data.yaml"
+    card_data.write_text(
+        "keep_cards:\n  all: []\n  decks: {}\nexcluded_cards: []\n"
+        "needed_cards:\n- Stale Card\npurchase_targets: []\n",
+        encoding="utf-8",
+    )
 
     assert module.main([], base_dir=str(tmp_path)) == 0
 
-    assert needed.read_text(encoding="utf-8") == "1 New Card\n"
+    assert yaml.safe_load(card_data.read_text(encoding="utf-8"))["needed_cards"] == ["New Card"]
     assert (tmp_path / "mtg_scanner_cache" / "deck_changes.json").exists()
     assert "Add (1): New Card" in capsys.readouterr().out
+
+
+def test_owned_enough_targets_are_excluded_from_needed_cards(tmp_path):
+    card_data = tmp_path / "card_data.yaml"
+    module.save_card_data({
+        "needed_cards": ["Owned Enough Card", "Price-Limited Card"],
+        "purchase_targets": [
+            {"name": "Owned Enough Card", "owned_enough": False},
+            {"name": "Price-Limited Card", "max_price": 7.0, "owned_enough": False},
+        ],
+    }, card_data)
+
+    targets = module.load_purchase_targets(card_data)
+    targets[0]["owned_enough"] = True
+    module.save_purchase_targets(targets, card_data)
+
+    assert module.load_needed_cards(card_data) == ["Price-Limited Card"]
+    assert module.save_needed_cards(["Owned Enough Card", "Price-Limited Card"], card_data) == [
+        "Price-Limited Card"
+    ]
 
 
 def test_keep_cards_are_not_cut(tmp_path):
@@ -65,3 +90,16 @@ def test_keep_cards_are_not_cut(tmp_path):
     )["Test Commander"]
 
     assert changes["cut"] == []
+
+
+def test_load_keep_cards_reads_central_card_data_section(tmp_path):
+    card_data = tmp_path / "card_data.yaml"
+    card_data.write_text(
+        "keep_cards:\n  all:\n  - Sol Ring\n  decks:\n    edgar:\n    - Silence\n",
+        encoding="utf-8",
+    )
+
+    keep = module.load_keep_cards(str(card_data))
+
+    assert "sol ring" in keep["*"]
+    assert "silence" in keep["edgar"]

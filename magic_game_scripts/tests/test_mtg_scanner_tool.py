@@ -24,6 +24,21 @@ def test_cache_root_override(monkeypatch, tmp_path):
     assert Path(scanner.cache_dir) == tmp_path / "mtg_scanner_cache"
 
 
+def test_load_exclusions_from_shared_card_data(monkeypatch, tmp_path):
+    monkeypatch.setattr(module.MTGDeckScanner, "_fetch_game_changers", lambda self: set())
+    scanner = module.MTGDeckScanner(cache_dir=str(tmp_path))
+    card_data = Path(scanner.cache_dir) / "card_data.yaml"
+    card_data.write_text(
+        "excluded_cards:\n- 'Tundra -> Hallowed Fountain'\n"
+        "- 'Scheming Symmetry # price watch'\n- Sol Ring\n",
+        encoding="utf-8",
+    )
+
+    assert scanner._load_exclusions() == {
+        "tundra": "Hallowed Fountain", "scheming symmetry": None, "sol ring": None
+    }
+
+
 def test_ranked_cards_prefers_permanents_on_ties(monkeypatch, tmp_path):
     from collections import Counter
     monkeypatch.setattr(module.MTGDeckScanner, "_fetch_game_changers", lambda self: set())
@@ -389,7 +404,7 @@ def test_recent_search_debug_reports_individual_decks(capsys):
 
 @pytest.mark.parametrize(
     ("source_lands", "target_lands"),
-    [(24, 27), (26, 27), (27, 27), (28, 28), (31, 31), (32, 31), (36, 31)],
+    [(24, 28), (26, 28), (27, 28), (28, 28), (31, 31), (32, 31), (36, 31)],
 )
 def test_analyze_commander_bounds_data_driven_land_target(capsys, tmp_path, source_lands, target_lands):
     scanner = module.MTGDeckScanner.__new__(module.MTGDeckScanner)
@@ -401,6 +416,7 @@ def test_analyze_commander_bounds_data_driven_land_target(capsys, tmp_path, sour
     scanner.excluded_cards = {}
     scanner.min_percentage = 0.2
     scanner.debug = False
+    scanner._scryfall_cache_dirty = 0
     scanner.snapshot_file = str(tmp_path / "snapshots.json")
     cards = ([f"Land {i}" for i in range(source_lands)] + [f"Instant {i}" for i in range(14)]
              + [f"Creature {i}" for i in range(99 - source_lands - 14)])
@@ -430,6 +446,7 @@ def test_analyze_commander_keeps_nonbasic_lands_when_basics_fill_target(capsys, 
     scanner.excluded_cards = {}
     scanner.min_percentage = 0.2
     scanner.debug = False
+    scanner._scryfall_cache_dirty = 0
     scanner.snapshot_file = str(tmp_path / "snapshots.json")
     cards = ([f"Land {i}" for i in range(6)] + [f"Instant {i}" for i in range(8)]
              + [f"Creature {i}" for i in range(55)])
@@ -458,6 +475,7 @@ def test_analyze_commander_warns_instead_of_overfilling_lands(capsys, tmp_path):
     scanner.excluded_cards = {}
     scanner.min_percentage = 0.2
     scanner.debug = False
+    scanner._scryfall_cache_dirty = 0
     scanner.snapshot_file = str(tmp_path / "snapshots.json")
     cards = [f"Land {i}" for i in range(28)] + ["Creature 1"]
     scanner._select_recent_decks = lambda page, url: (
@@ -516,3 +534,248 @@ def test_find_new_cards_reports_additions_after_first_run(monkeypatch, tmp_path)
     second = {"Creature": ["1 Old Card", "1 New Card"], "Land": ["1 Forest"]}
     assert scanner._find_new_cards("Cmdr|None", second) == [("New Card", "Creature")]
     assert scanner._find_new_cards("Cmdr|None", second) == []
+
+
+def _make_bare_scanner(tmp_path, interaction_map, min_interaction=12):
+    scanner = module.MTGDeckScanner.__new__(module.MTGDeckScanner)
+    scanner.cache_dir = str(tmp_path)
+    scanner.card_data_file = str(tmp_path / "card_data.yaml")
+    scanner.snapshot_file = str(tmp_path / "snapshots.json")
+    scanner.type_order = [
+        "Commander", "Creature", "Artifact", "Enchantment",
+        "Instant", "Sorcery", "Planeswalker", "Land",
+    ]
+    scanner.type_hierarchy = (
+        "Land", "Creature", "Artifact", "Enchantment",
+        "Instant", "Sorcery", "Planeswalker",
+    )
+    scanner.ui_noise = list(scanner.type_hierarchy)
+    scanner.excluded_cards = {}
+    scanner.rules = {"avoid_below_4": set(), "banned": set(), "unbanned": set()}
+    scanner.min_percentage = 0.2
+    scanner.min_interaction = min_interaction
+    scanner.debug = False
+    scanner._scryfall_cache_dirty = 0
+    scanner._selected_pool = []
+    scanner._combo_blocked = set()
+
+    class StubClassifier:
+        def prefetch(self, names):
+            pass
+
+        def classify(self, name):
+            return interaction_map.get(name, ())
+
+        def backfill_priority(self, name, bracket):
+            roles = set(interaction_map.get(name, ()))
+            if name.startswith("SlowWipe") and str(bracket) in ("4", "5"):
+                return (1, 1, 1)
+            return (0, 0 if "counterspell" in roles else 1, 0)
+
+    scanner.interaction_classifier = StubClassifier()
+    return scanner
+
+
+def test_analyze_commander_backfills_interaction_to_fallback_of_12(capsys, tmp_path):
+    interaction_map = {f"Counter {i}": ("counterspell",) for i in range(12)}
+    scanner = _make_bare_scanner(tmp_path, interaction_map, min_interaction=12)
+
+    base_cards = (
+        [f"Land {i}" for i in range(28)]
+        + [f"Counter {i}" for i in range(6)]
+        + [f"Ritual {i}" for i in range(10)]
+        + [f"Creature {i}" for i in range(55)]
+    )
+    # Alternative decks bring in 6 extra less-popular interaction cards (total 12 available)
+    alt_cards = base_cards[:-6] + [f"Counter {i}" for i in range(6, 12)]
+    decks = [(base_cards, {}) for _ in range(20)] + [(alt_cards, {}) for _ in range(10)]
+    scanner._select_recent_decks = lambda page, url: ([str(i) for i in range(30)], decks)
+
+    def scry(card):
+        if card.startswith("Land "):
+            return (card, "Land", True, False, None)
+        if card.startswith("Counter ") or card.startswith("Ritual "):
+            return (card, "Instant", True, False, None)
+        return (card, "Creature", True, False, None)
+
+    scanner.get_scryfall_data = scry
+    scanner.analyze_commander(None, "https://example.com/commander/Test")
+
+    output = capsys.readouterr().out
+    assert "12+ Interaction (source median: 6, fallback: 12)" in output
+    assert "Interaction: 12/12 target" in output
+    assert sum(map(int, module.re.findall(r"^### \w+ \((\d+)\)$", output, module.re.MULTILINE))) == 100
+
+
+def test_analyze_commander_tracks_source_interaction_above_fallback(capsys, tmp_path):
+    interaction_map = {f"Answer {i}": ("spot_removal",) for i in range(18)}
+    scanner = _make_bare_scanner(tmp_path, interaction_map, min_interaction=12)
+
+    deck_a = (
+        [f"Land {i}" for i in range(28)]
+        + [f"Answer {i}" for i in range(16)]
+        + [f"Creature {i}" for i in range(55)]
+    )
+    deck_b = deck_a[:-2] + ["Answer 16", "Answer 17"]
+    decks = [(deck_a, {}) for _ in range(16)] + [(deck_b, {}) for _ in range(14)]
+    scanner._select_recent_decks = lambda page, url: ([str(i) for i in range(30)], decks)
+
+    def scry(card):
+        if card.startswith("Land "):
+            return (card, "Land", True, False, None)
+        if card.startswith("Answer "):
+            return (card, "Instant", True, False, None)
+        return (card, "Creature", True, False, None)
+
+    scanner.get_scryfall_data = scry
+    scanner.analyze_commander(None, "https://example.com/commander/Test")
+
+    output = capsys.readouterr().out
+    assert "16+ Interaction (source median: 16)" in output
+    assert "Interaction: 17/16 target" in output
+    assert sum(map(int, module.re.findall(r"^### \w+ \((\d+)\)$", output, module.re.MULTILINE))) == 100
+
+
+def test_pass_4b_deprioritizes_slow_wipe_in_bracket_5(capsys, tmp_path):
+    interaction_map = {
+        **{f"Core {i}": ("spot_removal",) for i in range(11)},
+        "SlowWipe 1": ("board_wipe",),
+        "CheapCounter 1": ("counterspell",),
+    }
+    scanner = _make_bare_scanner(tmp_path, interaction_map, min_interaction=12)
+
+    core = (
+        [f"Land {i}" for i in range(28)]
+        + [f"Core {i}" for i in range(11)]
+        + [f"Creature {i}" for i in range(60)]
+    )
+    with_wipe = core[:-1] + ["SlowWipe 1"]
+    with_counter = core[:-1] + ["CheapCounter 1"]
+    # SlowWipe appears in more decks than CheapCounter, but Bracket 5 prefers cheap stack interaction.
+    decks = (
+        [(core, {}) for _ in range(10)]
+        + [(with_wipe, {}) for _ in range(6)]
+        + [(with_counter, {}) for _ in range(4)]
+    )
+    scanner._select_recent_decks = lambda page, url: ([str(i) for i in range(20)], decks)
+
+    def scry(card):
+        if card.startswith("Land "):
+            return (card, "Land", True, False, None)
+        if card.startswith("SlowWipe"):
+            return (card, "Sorcery", True, False, None)
+        if card.startswith("CheapCounter") or card.startswith("Core "):
+            return (card, "Instant", True, False, None)
+        return (card, "Creature", True, False, None)
+
+    scanner.get_scryfall_data = scry
+    scanner.analyze_commander(None, "https://example.com/commander/Test", bracket=5)
+
+    output = capsys.readouterr().out
+    assert "Interaction: 12/12 target" in output
+    assert "1 CheapCounter 1" in output
+    assert "1 SlowWipe 1" not in output
+
+
+def test_pass_4b_swaps_utility_land_for_interaction_land(capsys, tmp_path):
+    interaction_map = {
+        **{f"Core {i}": ("spot_removal",) for i in range(11)},
+        "ChannelLand 1": ("bounce",),
+    }
+    scanner = _make_bare_scanner(tmp_path, interaction_map, min_interaction=12)
+
+    core = (
+        [f"Land {i}" for i in range(28)]
+        + [f"Core {i}" for i in range(11)]
+        + [f"Creature {i}" for i in range(60)]
+    )
+    with_channel = core[:-1] + ["ChannelLand 1"]
+    decks = [(core, {}) for _ in range(15)] + [(with_channel, {}) for _ in range(5)]
+    scanner._select_recent_decks = lambda page, url: ([str(i) for i in range(20)], decks)
+
+    def scry(card):
+        if card.startswith("Land ") or card == "ChannelLand 1":
+            return (card, "Land", True, False, None)
+        if card.startswith("Core "):
+            return (card, "Instant", True, False, None)
+        return (card, "Creature", True, False, None)
+
+    scanner.get_scryfall_data = scry
+    scanner.analyze_commander(None, "https://example.com/commander/Test", bracket=5)
+
+    output = capsys.readouterr().out
+    assert "### Land (28)" in output
+    assert "1 ChannelLand 1" in output
+    assert "Interaction: 12/12 target" in output
+    assert sum(map(int, module.re.findall(r"^### \w+ \((\d+)\)$", output, module.re.MULTILINE))) == 100
+
+
+def test_keep_cards_does_not_cut_lands_before_nonland_interaction(capsys, tmp_path):
+    cache_dir = tmp_path / "mtg_scanner_cache"
+    decks_dir = tmp_path / "moxfield_cache" / "decks"
+    cache_dir.mkdir()
+    decks_dir.mkdir(parents=True)
+    (cache_dir / "card_data.yaml").write_text(
+        "keep_cards:\n  decks:\n    test:\n    - KeepCreature 1\n",
+        encoding="utf-8",
+    )
+    (decks_dir / "test.txt").write_text(
+        "1 Test\n1 KeepCreature 1\n",
+        encoding="utf-8",
+    )
+    # Every spell in the deck is interaction, so keeping a creature must cut an
+    # interaction creature rather than cutting a Land.
+    interaction_map = {f"Answer {i}": ("spot_removal",) for i in range(71)}
+    scanner = _make_bare_scanner(cache_dir, interaction_map, min_interaction=12)
+    cards = [f"Land {i}" for i in range(28)] + [f"Answer {i}" for i in range(71)]
+    scanner._select_recent_decks = lambda page, url: (["0"], [(cards, {})])
+
+    def scry(card):
+        if card.startswith("Land "):
+            return (card, "Land", True, False, None)
+        return (card, "Creature", True, False, None)
+
+    scanner.get_scryfall_data = scry
+    scanner.analyze_commander(None, "https://example.com/commander/Test")
+
+    output = capsys.readouterr().out
+    assert "### Land (28)" in output
+    assert "1 KeepCreature 1" in output
+    assert "Could not build a complete deck within the land range" not in output
+
+
+def test_fetchable_safety_net_cuts_non_interaction_utility_land_first(capsys, tmp_path):
+    interaction_map = {
+        "InteractionLand": ("protection",),
+        **{f"Spell {i}": ("spot_removal",) for i in range(12)},
+    }
+    scanner = _make_bare_scanner(tmp_path, interaction_map, min_interaction=12)
+    # InteractionLand is at the end (less popular), PlainUtilLand is also a non-subtype utility land.
+    cards = (
+        [f"Forest {i}" for i in range(1)]
+        + ["PlainUtilLand"]
+        + ["InteractionLand"]
+        + [f"Land {i}" for i in range(25)]
+        + [f"Spell {i}" for i in range(12)]
+        + [f"Creature {i}" for i in range(59)]
+    )
+    # Provide basic Forest count so fetchable target exceeds actual Forest lands and forces a swap.
+    scanner._select_recent_decks = lambda page, url: (["0"], [(cards, {"forest": 2})])
+
+    def scry(card):
+        if card.startswith("Forest "):
+            return (card, "Basic Land — Forest", True, False, None)
+        if card == "Forest":
+            return (card, "Basic Land — Forest", True, False, None)
+        if card in ("PlainUtilLand", "InteractionLand") or card.startswith("Land "):
+            return (card, "Land", True, False, None)
+        if card.startswith("Spell "):
+            return (card, "Instant", True, False, None)
+        return (card, "Creature", True, False, None)
+
+    scanner.get_scryfall_data = scry
+    scanner.analyze_commander(None, "https://example.com/commander/Test")
+
+    output = capsys.readouterr().out
+    assert "1 InteractionLand" in output
+    assert "Cut 'InteractionLand'" not in output

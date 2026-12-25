@@ -166,10 +166,11 @@ Replace the example with a text decklist path. Run without an argument to shop
 for the cards in `mtg_scanner_cache\needed_cards.txt` only; the review shows
 which decks need each card, and your Moxfield printings are listed for
 comparison. Add `--all-decks` to also target every card in your cached Moxfield
-decks. You can also add targets to `meeple_cache\meeple_config.yaml`. The script
-creates an empty configuration on first run. Imported names are added as targets
-with a default maximum price; the interactive review produces cart links for
-selected matches.
+decks. Purchase targets shared with TCGplayer are stored in
+`mtg_scanner_cache\purchase_targets.yaml`; imported names are added there with a
+default maximum price. Existing target entries in the Meeple and TCGplayer
+configs are migrated to that file on first run. The interactive review produces
+cart links for selected matches.
 Inventory and review state are stored in `meeple_cache`.
 
 ## TCGplayer variant scanner
@@ -194,7 +195,8 @@ TCGplayer options and do not need to meet the foreign-card discount.
 By default, scanning focuses on cards your decks still need, based on
 `mtg_scanner_cache\needed_cards.txt` and the deck change report. Imported
 Moxfield deck printings appear for comparison. It reads and creates
-`tcgplayer_cache\tcgplayer_config.yaml`; add explicit targets there as needed:
+`tcgplayer_cache\tcgplayer_config.yaml` for provider settings. Add explicit
+targets to the shared `mtg_scanner_cache\purchase_targets.yaml` file:
 
 ```yaml
 targets:
@@ -213,7 +215,10 @@ python .\magic_game_scripts\tcgplayer_variant_scanner.py --from-cache
 python .\magic_game_scripts\tcgplayer_variant_scanner.py --cheapest
 ```
 
-An optional decklist imports its cards as targets. Use `--all-decks` to scan
+An optional decklist imports its cards as targets. Shared target rules, including
+maximum prices, skip flags, exclusions and `owned_enough`, are stored in
+`mtg_scanner_cache\purchase_targets.yaml`; cache TTL and search settings remain
+provider-specific. Use `--all-decks` to scan
 every configured and cached Moxfield card; without it, existing deck cards are
 comparison data and the scan focuses on needed cards. Repeat `--card` to limit
 the scan to specific names. `--force` ignores cached search and listing data.
