@@ -3,6 +3,10 @@
 Uses curated Scryfall Tagger oracle tags plus compact oracle-text rules to sort
 cards into the five cEDH interaction categories, cached separately from
 ``scryfall_data.pkl`` so its 5-tuple format stays intact.
+
+Config is loaded from ``mtg_scanner_cache/mtg_interaction_config.yaml`` (or an
+explicit path passed to ``load_interaction_config``/``InteractionClassifier``).
+Missing config falls back to built-in defaults.
 """
 import os
 import pickle
@@ -10,90 +14,180 @@ import re
 import time
 
 import requests
+import yaml
 
 if __package__:
     from .mtg_bracket_rules import _key as normalize_name
 else:
     from mtg_bracket_rules import _key as normalize_name
 
-DEFAULT_MIN_INTERACTION = 12
-TAG_CACHE_TTL_SECONDS = 7 * 86400
-USER_AGENT = "EDH-Builder-Script/1.0"
-CATEGORIES = ("stack_interaction", "protection", "spot_removal", "board_wipe", "stax_hate")
-STACK_ROLES = frozenset({"stack_interaction", "protection"})
-
-# Valid Scryfall Tagger tags (`change-target` = redirect; `rule-of-law`+`hatebear` = stax).
-ORACLE_TAG_QUERIES = {
-    "stack_interaction": ("otag:counterspell", "otag:change-target", "otag:stifle"),
-    "protection": ("otag:silence", "otag:protects-permanent"),
-    "spot_removal": ("otag:edict",),
-    "stax_hate": ("otag:rule-of-law", "otag:hatebear", "otag:graveyard-hate"),
+DEFAULT_CONFIG = {
+    "min_interaction": 14,
+    "tag_cache_ttl_seconds": 7 * 86400,
+    "user_agent": "EDH-Builder-Script/1.0",
+    "scryfall_request_delay_seconds": 0.1,
+    "scryfall_timeout_seconds": 20,
+    "scryfall_search_url": "https://api.scryfall.com/cards/search",
+    "scryfall_collection_url": "https://api.scryfall.com/cards/collection",
+    "meta_cache_filename": "scryfall_card_meta.pkl",
+    "tags_cache_filename": "scryfall_interaction_tags.pkl",
+    "categories": ["stack_interaction", "protection", "spot_removal", "board_wipe", "stax_hate"],
+    "stack_roles": ["stack_interaction", "protection"],
+    "oracle_tag_queries": {
+        "stack_interaction": ["otag:counterspell", "otag:change-target", "otag:stifle"],
+        "protection": ["otag:silence", "otag:protects-permanent"],
+        "spot_removal": ["otag:edict"],
+        "stax_hate": ["otag:rule-of-law", "otag:hatebear", "otag:graveyard-hate"],
+    },
+    "excluded_non_interaction": [
+        "aetherflux reservoir", "archivist of oghma", "consecrated sphinx",
+        "esper sentinel", "faerie mastermind", "ledger shredder", "mystic remora",
+        "pollywog prodigy", "rhystic study", "smothering tithe", "tataru taru",
+        "trouble in pairs",
+    ],
+    "patterns": {
+        "qualifier": r"(?:(?:non\w+|attacking|blocking|tapped|untapped|legendary|mono\w+|face-down|colorless|multicolored|activated|triggered)\s+)*",
+        "noun": (
+            r"(?:artifacts?|enchantments?|creatures?|planeswalkers?|permanents?|spells?|lands?|nonland|nonbasic)"
+            r"(?:(?:,\s*|\s+(?:or|and/or)\s+)(?:artifacts?|enchantments?|creatures?|planeswalkers?|permanents?|spells?|lands?))*"
+        ),
+        "rules": {
+            "stack_interaction": [
+                r"\bcounter target (?:spell|activated|triggered|noncreature|creature|instant|sorcery|artifact|enchantment|legendary|planeswalker)",
+                r"\bcounter that spell\b",
+                r"\bchange the target of target (?:spell|activated|triggered|ability)",
+                r"\bchoose new targets for target spell\b",
+                r"\bexile (?:target|any number of target) spells?\b",
+            ],
+            "protection": [
+                r"\b(?:your opponents|opponents|players) can't cast spells (?:during|this turn)\b",
+                r"\byou can't lose the game\b",
+                r"\bspells you control can't be countered\b",
+                r"\bcan't be countered by (?:blue|black|red|white|green)\b",
+                r"\bcan't be the target of spells or abilities your opponents control\b",
+                r"\b(?:target (?:creature|permanent)|(?:creatures|permanents) you control|all creatures|you and permanents you control|you) (?:gains?|have) (?:hexproof|indestructible|shroud|protection from)\b[^.]*\buntil end of turn\b",
+                r"\bphases? out\b",
+            ],
+            "stax_hate": [
+                r"\b(?:your opponents|opponents|players|each player) can't (?:cast|search|draw more than)\b",
+                r"\bif an opponent would search a library\b",
+                r"\b(?:permanent|creature|artifact) cards in graveyards\b[^.]*\bcan't enter\b",
+                r"\bdon't cause abilities to trigger\b",
+                r"\bnonbasic lands are mountains\b",
+                r"\bcosts? \{\d+\} more to cast\b",
+                r"\bactivated abilities of (?:artifacts|creatures|planeswalkers|enchantments|lands|sources with the chosen name)(?:, (?:and |or )?(?:artifacts|creatures|planeswalkers|enchantments|lands))* (?:and (?:artifacts|creatures|planeswalkers|enchantments|lands) )?can't be activated\b",
+                r"\bif no mana was spent to cast it, counter that spell\b",
+                r"\bexile (?:all|target player's|each opponent's|each player's) graveyards?\b",
+                r"\bexile up to \w+ target cards? from (?:a|an opponent's|target player's) graveyard\b",
+                r"\bputs? all the cards from (?:their|target player's) graveyard on the bottom of their library\b",
+            ],
+            "spot_removal": [
+                r"\btarget creature gets -(?:\d+|x)/-(?:\d+|x)\b",
+                r"\bwhenever a creature deals damage to you, destroy it\b",
+                r"\b(?:each|target) (?:opponent|player) sacrifices (?:a|an|one|two|three|x) (?:(?:non\w+|attacking|tapped|legendary)\s+)*(?:creature|planeswalker|permanent|artifact|enchantment|nonland)",
+                r"\bdeals? (?:\d+|x) damage (?:divided as you choose )?(?:to|among) (?:any number of |up to \w+ )?(?:any target|target (?:(?:attacking|blocking|tapped|untapped|nonflying|flying|non\w+)\s+)*(?:creature|planeswalker)(?! it's blocking))",
+                r"\breturn (?:up to \w+ )?target {QUAL}{NOUN}[^.]*?\bto (?:its|their) owner's hand\b",
+            ],
+            "board_wipe": [
+                r"\b(?:destroy|exile) (?:all|each) (?:(?:non\w+|attacking|tapped|other|face-down)\s+)*(?:creatures|nonland|artifacts|enchantments|permanents)\b",
+                r"\ball creatures get -(?:\d+|x)/-(?:\d+|x)\b",
+                r"\bdeals? (?:\d+|x) damage to each creature\b",
+                r"\breturn all (?:nonland )?permanents(?: you don't control)? to their owners' hands\b",
+                r"\boverload\s+\{[^}]+\}",
+            ],
+        },
+        "spot_destroy_exile": r"\b(?:destroy|exile) (?:up to \w+ )?target {QUAL}{NOUN}\b(?! (?:card )?from (?:a|your|target player's|an opponent's) graveyard)",
+        "graveyard_from": r"\bcard\b[^.]*\bfrom (?:a|your|an opponent's|target player's) graveyard\b",
+        "reminder": r"\([^)]*\)",
+        "free_alt": [
+            r"\brather than pay this spell's mana cost\b",
+            r"\bwithout paying this spell's mana cost\b",
+            r"\bif you control a commander, you may cast this spell\b",
+            r"\bif an opponent (?:has )?cast three or more spells\b",
+            r"\bif you control a (?:plains|island|swamp|mountain|forest)\b[^.]*without paying",
+            r"\bpay \d+ life rather than pay\b",
+            r"\bexile a (?:white|blue|black|red|green) card from your hand\b",
+        ],
+        "one_sided": [
+            r"\byou don't control\b",
+            r"\boverload\b",
+            r"\bwith mana value \d+ or less\b",
+        ],
+    },
 }
 
-# Draw engines / wincons excluded even when Scryfall groups them with hatebears.
-EXCLUDED_NON_INTERACTION = frozenset({
-    "aetherflux reservoir", "archivist of oghma", "consecrated sphinx",
-    "esper sentinel", "faerie mastermind", "ledger shredder", "mystic remora",
-    "pollywog prodigy", "rhystic study", "smothering tithe", "tataru taru",
-    "trouble in pairs",
-})
 
-_QUAL = r"(?:(?:non\w+|attacking|blocking|tapped|untapped|legendary|mono\w+|face-down|colorless|multicolored|activated|triggered)\s+)*"
-_NOUN = (
-    r"(?:artifacts?|enchantments?|creatures?|planeswalkers?|permanents?|spells?|lands?|nonland|nonbasic)"
-    r"(?:(?:,\s*|\s+(?:or|and/or)\s+)(?:artifacts?|enchantments?|creatures?|planeswalkers?|permanents?|spells?|lands?))*"
-)
-_RULES = {
-    "stack_interaction": re.compile(
-        r"\bcounter target (?:spell|activated|triggered|noncreature|creature|instant|sorcery|artifact|enchantment|legendary|planeswalker)"
-        r"|\bcounter that spell\b|\bchange the target of target (?:spell|activated|triggered|ability)"
-        r"|\bchoose new targets for target spell\b|\bexile (?:target|any number of target) spells?\b"
-    ),
-    "protection": re.compile(
-        r"\b(?:your opponents|opponents|players) can't cast spells (?:during|this turn)\b"
-        r"|\byou can't lose the game\b|\bspells you control can't be countered\b"
-        r"|\bcan't be countered by (?:blue|black|red|white|green)\b"
-        r"|\bcan't be the target of spells or abilities your opponents control\b"
-        r"|\b(?:target (?:creature|permanent)|(?:creatures|permanents) you control|all creatures|you and permanents you control|you)"
-        r" (?:gains?|have) (?:hexproof|indestructible|shroud|protection from)\b[^.]*\buntil end of turn\b|\bphases? out\b"
-    ),
-    "stax_hate": re.compile(
-        r"\b(?:your opponents|opponents|players|each player) can't (?:cast|search|draw more than)\b"
-        r"|\bif an opponent would search a library\b|\b(?:permanent|creature|artifact) cards in graveyards\b[^.]*\bcan't enter\b"
-        r"|\bdon't cause abilities to trigger\b|\bnonbasic lands are mountains\b|\bcosts? \{\d+\} more to cast\b"
-        r"|\bactivated abilities of (?:artifacts|creatures|planeswalkers|enchantments|lands|sources with the chosen name)"
-        r"(?:, (?:and |or )?(?:artifacts|creatures|planeswalkers|enchantments|lands))* (?:and (?:artifacts|creatures|planeswalkers|enchantments|lands) )?can't be activated\b"
-        r"|\bif no mana was spent to cast it, counter that spell\b"
-        r"|\bexile (?:all|target player's|each opponent's|each player's) graveyards?\b"
-        r"|\bexile up to \w+ target cards? from (?:a|an opponent's|target player's) graveyard\b"
-        r"|\bputs? all the cards from (?:their|target player's) graveyard on the bottom of their library\b"
-    ),
-    "spot_removal": re.compile(
-        r"\btarget creature gets -(?:\d+|x)/-(?:\d+|x)\b|\bwhenever a creature deals damage to you, destroy it\b"
-        r"|\b(?:each|target) (?:opponent|player) sacrifices (?:a|an|one|two|three|x) "
-        r"(?:(?:non\w+|attacking|tapped|legendary)\s+)*(?:creature|planeswalker|permanent|artifact|enchantment|nonland)"
-        r"|\bdeals? (?:\d+|x) damage (?:divided as you choose )?(?:to|among) "
-        r"(?:any number of |up to \w+ )?(?:any target|target (?:(?:attacking|blocking|tapped|untapped|nonflying|flying|non\w+)\s+)*(?:creature|planeswalker)(?! it's blocking))"
-        rf"|\breturn (?:up to \w+ )?target {_QUAL}{_NOUN}[^.]*?\bto (?:its|their) owner's hand\b"
-    ),
-    "board_wipe": re.compile(
-        r"\b(?:destroy|exile) (?:all|each) (?:(?:non\w+|attacking|tapped|other|face-down)\s+)*(?:creatures|nonland|artifacts|enchantments|permanents)\b"
-        r"|\ball creatures get -(?:\d+|x)/-(?:\d+|x)\b|\bdeals? (?:\d+|x) damage to each creature\b"
-        r"|\breturn all (?:nonland )?permanents(?: you don't control)? to their owners' hands\b|\boverload\s+\{[^}]+\}"
-    ),
-}
-_SPOT_DESTROY_EXILE_RE = re.compile(
-    rf"\b(?:destroy|exile) (?:up to \w+ )?target {_QUAL}{_NOUN}\b(?! (?:card )?from (?:a|your|target player's|an opponent's) graveyard)"
-)
-_GRAVEYARD_FROM_RE = re.compile(r"\bcard\b[^.]*\bfrom (?:a|your|an opponent's|target player's) graveyard\b")
-_REMINDER_RE = re.compile(r"\([^)]*\)")
-_FREE_ALT_RE = re.compile(
-    r"\brather than pay this spell's mana cost\b|\bwithout paying this spell's mana cost\b"
-    r"|\bif you control a commander, you may cast this spell\b|\bif an opponent (?:has )?cast three or more spells\b"
-    r"|\bif you control a (?:plains|island|swamp|mountain|forest)\b[^.]*without paying"
-    r"|\bpay \d+ life rather than pay\b|\bexile a (?:white|blue|black|red|green) card from your hand\b"
-)
-_ONE_SIDED_RE = re.compile(r"\byou don't control\b|\boverload\b|\bwith mana value \d+ or less\b")
+def _deep_merge(base, override):
+    merged = dict(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _default_cache_dir():
+    return os.path.join(os.getenv("CACHE_ROOT", os.path.abspath(os.path.dirname(__file__))), "mtg_scanner_cache")
+
+
+def load_interaction_config(cache_dir=None, config_path=None):
+    """Load interaction config from cache, merged over built-in defaults."""
+    config = dict(DEFAULT_CONFIG)
+    base_dir = cache_dir or _default_cache_dir()
+    path = config_path or os.path.join(base_dir, "mtg_interaction_config.yaml")
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            if isinstance(data, dict):
+                nested = data.get("interaction")
+                if isinstance(nested, dict):
+                    data = nested
+                config = _deep_merge(DEFAULT_CONFIG, data)
+        except Exception:
+            config = dict(DEFAULT_CONFIG)
+    return config
+
+
+def _compile_patterns(patterns):
+    qual = patterns.get("qualifier", "")
+    noun = patterns.get("noun", "")
+
+    def fmt(value):
+        if isinstance(value, list):
+            value = "|".join(value)
+        # Only substitute known placeholders; regex quantifiers like {2} must remain.
+        return str(value).replace("{QUAL}", qual).replace("{NOUN}", noun)
+
+    rules = {}
+    for cat, pat in (patterns.get("rules") or {}).items():
+        rules[cat] = re.compile(fmt(pat))
+    return {
+        "rules": rules,
+        "spot_destroy_exile": re.compile(fmt(patterns.get("spot_destroy_exile", r"$^"))),
+        "graveyard_from": re.compile(fmt(patterns.get("graveyard_from", r"$^"))),
+        "reminder": re.compile(fmt(patterns.get("reminder", r"$^"))),
+        "free_alt": re.compile(fmt(patterns.get("free_alt", r"$^"))),
+        "one_sided": re.compile(fmt(patterns.get("one_sided", r"$^"))),
+    }
+
+
+_CONFIG = load_interaction_config()
+DEFAULT_MIN_INTERACTION = int(_CONFIG["min_interaction"])
+TAG_CACHE_TTL_SECONDS = int(_CONFIG["tag_cache_ttl_seconds"])
+USER_AGENT = str(_CONFIG["user_agent"])
+CATEGORIES = tuple(_CONFIG["categories"])
+STACK_ROLES = frozenset(_CONFIG["stack_roles"])
+ORACLE_TAG_QUERIES = {k: tuple(v) for k, v in (_CONFIG.get("oracle_tag_queries") or {}).items()}
+EXCLUDED_NON_INTERACTION = frozenset(str(x).lower() for x in (_CONFIG.get("excluded_non_interaction") or []))
+_PATTERNS = _compile_patterns(_CONFIG.get("patterns") or {})
+_RULES = _PATTERNS["rules"]
+_SPOT_DESTROY_EXILE_RE = _PATTERNS["spot_destroy_exile"]
+_GRAVEYARD_FROM_RE = _PATTERNS["graveyard_from"]
+_REMINDER_RE = _PATTERNS["reminder"]
+_FREE_ALT_RE = _PATTERNS["free_alt"]
+_ONE_SIDED_RE = _PATTERNS["one_sided"]
 
 
 def _extract_meta(card):
@@ -156,10 +250,18 @@ def is_slow_board_wipe(meta, roles):
 class InteractionClassifier:
     """Lazy, disk-cached classifier backed by Scryfall oracle tags and metadata."""
 
-    def __init__(self, cache_dir, session=None):
+    def __init__(self, cache_dir, session=None, config_path=None):
         self.cache_dir, self.session = cache_dir, session or requests
-        self.meta_cache_file = os.path.join(cache_dir, "scryfall_card_meta.pkl")
-        self.tags_cache_file = os.path.join(cache_dir, "scryfall_interaction_tags.pkl")
+        self.config = load_interaction_config(cache_dir, config_path=config_path)
+        self.user_agent = str(self.config.get("user_agent", USER_AGENT))
+        self.request_delay = float(self.config.get("scryfall_request_delay_seconds", 0.1))
+        self.request_timeout = float(self.config.get("scryfall_timeout_seconds", 20))
+        self.tag_cache_ttl_seconds = int(self.config.get("tag_cache_ttl_seconds", TAG_CACHE_TTL_SECONDS))
+        self.search_url = str(self.config.get("scryfall_search_url", "https://api.scryfall.com/cards/search"))
+        self.collection_url = str(self.config.get("scryfall_collection_url", "https://api.scryfall.com/cards/collection"))
+        self.oracle_tag_queries = {k: tuple(v) for k, v in (self.config.get("oracle_tag_queries") or ORACLE_TAG_QUERIES).items()}
+        self.meta_cache_file = os.path.join(cache_dir, self.config.get("meta_cache_filename", "scryfall_card_meta.pkl"))
+        self.tags_cache_file = os.path.join(cache_dir, self.config.get("tags_cache_filename", "scryfall_interaction_tags.pkl"))
         self._meta = self._tags = None
         self._dirty = False
 
@@ -180,10 +282,10 @@ class InteractionClassifier:
         os.replace(tmp, path)
 
     def _fetch_tag(self, query):
-        names, url, params = set(), "https://api.scryfall.com/cards/search", {"q": f"{query} game:paper"}
+        names, url, params = set(), self.search_url, {"q": f"{query} game:paper"}
         while url:
-            time.sleep(0.1)
-            r = self.session.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=20)
+            time.sleep(self.request_delay)
+            r = self.session.get(url, params=params, headers={"User-Agent": self.user_agent}, timeout=self.request_timeout)
             params = None
             if r.status_code != 200:
                 break
@@ -197,13 +299,13 @@ class InteractionClassifier:
     def _ensure_tags(self):
         if self._tags is not None:
             return self._tags
-        cached = self._load(self.tags_cache_file, TAG_CACHE_TTL_SECONDS)
-        if cached and set(ORACLE_TAG_QUERIES).issubset(cached):
+        cached = self._load(self.tags_cache_file, self.tag_cache_ttl_seconds)
+        if cached and set(self.oracle_tag_queries).issubset(cached):
             self._tags = cached
             return self._tags
-        tags = {cat: set() for cat in ORACLE_TAG_QUERIES}
+        tags = {cat: set() for cat in self.oracle_tag_queries}
         try:
-            for cat, queries in ORACLE_TAG_QUERIES.items():
+            for cat, queries in self.oracle_tag_queries.items():
                 for q in queries:
                     tags[cat].update(self._fetch_tag(q))
         except (requests.RequestException, ValueError):
@@ -232,11 +334,11 @@ class InteractionClassifier:
                 if not pending:
                     break
                 try:
-                    time.sleep(0.1)
+                    time.sleep(self.request_delay)
                     r = self.session.post(
-                        "https://api.scryfall.com/cards/collection",
+                        self.collection_url,
                         json={"identifiers": [{"name": n} for n in pending]},
-                        headers={"User-Agent": USER_AGENT}, timeout=20,
+                        headers={"User-Agent": self.user_agent}, timeout=self.request_timeout,
                     )
                     if r.status_code != 200:
                         break
