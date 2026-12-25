@@ -32,20 +32,52 @@ else:
 
 class MTGDeckScanner:
     MAX_FAST_MANA_BRACKET_4 = bracket_rules.MAX_FAST_MANA_BRACKET_4
+    DEFAULT_SETTINGS = {
+        "min_percentage": 0.20,
+        "min_interaction": DEFAULT_MIN_INTERACTION,
+        "min_decks_target": 30,
+        "min_usable_decks": 30,
+        "target_lands_min": 28,
+        "target_lands_max": 31,
+        "instant_max_overage": 2,
+        "topdeck_cache_ttl_days": 7,
+        "game_changer_cache_ttl_days": 7,
+        "scryfall_cache_flush_every": 25,
+        "scryfall_request_delay_seconds": 0.1,
+        "scryfall_timeout_seconds": 20,
+        "user_agent": "EDH-Builder-Script/1.0",
+        "type_order": [
+            "Commander", "Creature", "Artifact", "Enchantment",
+            "Instant", "Sorcery", "Planeswalker", "Land",
+        ],
+        "type_hierarchy": [
+            "Land", "Creature", "Artifact", "Enchantment",
+            "Instant", "Sorcery", "Planeswalker",
+        ],
+        "ui_noise": [
+            "Artifact", "Creature", "Instant", "Sorcery",
+            "Enchantment", "Land", "Planeswalker",
+        ],
+        "basic_land_types": ["Plains", "Island", "Swamp", "Mountain", "Forest"],
+        "basic_types_for_fill": ["Forest", "Island", "Swamp", "Mountain", "Plains", "Wastes"],
+        "fetch_land_names": [
+            "arid mesa", "bloodstained mire", "flooded strand", "marsh flats",
+            "misty rainforest", "polluted delta", "scalding tarn", "verdant catacombs",
+            "windswept heath", "wooded foothills",
+        ],
+    }
 
     def __init__(
         self,
         cache_dir=None,
         config_filename="mtg_scanner_config.yaml",
         rules_filename="commander_rules.yaml",
-        min_percentage=0.20,
-        min_interaction=DEFAULT_MIN_INTERACTION,
+        min_percentage=None,
+        min_interaction=None,
         debug=False,
     ):
         base_cache = os.getenv("CACHE_ROOT", os.path.abspath(os.path.dirname(__file__)))
         self.cache_dir = cache_dir or os.path.join(base_cache, "mtg_scanner_cache")
-        self.min_percentage = min_percentage
-        self.min_interaction = min_interaction
         self.debug = debug
 
         os.makedirs(self.cache_dir, exist_ok=True)
@@ -60,18 +92,27 @@ class MTGDeckScanner:
         self.snapshot_file = os.path.join(self.cache_dir, "decklist_snapshots.json")
         self.needed_cards_file = self.card_data_file
 
-        self.type_order = [
-            "Commander", "Creature", "Artifact", "Enchantment",
-            "Instant", "Sorcery", "Planeswalker", "Land",
-        ]
-        self.type_hierarchy = (
-            "Land", "Creature", "Artifact", "Enchantment",
-            "Instant", "Sorcery", "Planeswalker",
-        )
-        self.ui_noise = [
-            "Artifact", "Creature", "Instant", "Sorcery",
-            "Enchantment", "Land", "Planeswalker",
-        ]
+        self.config_data = self._load_config_file()
+        self.settings = self._load_settings()
+        self.min_percentage = self.settings["min_percentage"] if min_percentage is None else min_percentage
+        self.min_interaction = self.settings["min_interaction"] if min_interaction is None else min_interaction
+        self.min_decks_target = int(self.settings["min_decks_target"])
+        self.min_usable_decks = int(self.settings["min_usable_decks"])
+        self.target_lands_min = int(self.settings["target_lands_min"])
+        self.target_lands_max = int(self.settings["target_lands_max"])
+        self.instant_max_overage = int(self.settings["instant_max_overage"])
+        self.topdeck_cache_ttl_seconds = int(self.settings["topdeck_cache_ttl_days"]) * 86400
+        self.game_changer_cache_ttl_seconds = int(self.settings["game_changer_cache_ttl_days"]) * 86400
+        self.scryfall_cache_flush_every = int(self.settings["scryfall_cache_flush_every"])
+        self.scryfall_request_delay_seconds = float(self.settings["scryfall_request_delay_seconds"])
+        self.scryfall_timeout_seconds = float(self.settings["scryfall_timeout_seconds"])
+        self.user_agent = str(self.settings["user_agent"])
+        self.type_order = list(self.settings["type_order"])
+        self.type_hierarchy = tuple(self.settings["type_hierarchy"])
+        self.ui_noise = list(self.settings["ui_noise"])
+        self.basic_land_types = list(self.settings["basic_land_types"])
+        self.basic_types_for_fill = list(self.settings["basic_types_for_fill"])
+        self.fetch_land_names = {str(name).lower() for name in self.settings["fetch_land_names"]}
 
         self.commander_targets = self._load_config_urls()
         self.excluded_cards = self._load_exclusions()
@@ -80,7 +121,7 @@ class MTGDeckScanner:
         self._selected_pool = []
         self._combo_blocked = set()
 
-        self.topdeck_cache = self._load_cache(self.urls_cache_file, ttl_seconds=7 * 86400)
+        self.topdeck_cache = self._load_cache(self.urls_cache_file, ttl_seconds=self.topdeck_cache_ttl_seconds)
         self.deck_cache = self._load_cache(self.deck_cache_file)
         self.scryfall_cache = self._load_cache(self.scryfall_cache_file)
         self._scryfall_cache_dirty = 0
@@ -93,21 +134,73 @@ class MTGDeckScanner:
         if self.debug:
             print(message)
 
-    def _load_config_urls(self):
+    def _load_config_file(self):
         if os.path.exists(self.config_file):
             try:
                 with open(self.config_file, "r", encoding="utf-8") as f:
-                    config_data = yaml.safe_load(f)
-                    if config_data and "commander_urls" in config_data:
-                        targets = []
-                        for item in config_data["commander_urls"]:
-                            if isinstance(item, dict):
-                                targets.append(item)
-                            else:
-                                targets.append({"url": item, "bracket": None})
-                        return targets
+                    data = yaml.safe_load(f) or {}
+                if isinstance(data, dict):
+                    return data
             except Exception as e:
                 print(f"Error parsing configuration file {self.config_file}: {e}")
+        return {}
+
+    def _load_settings(self):
+        settings = dict(self.DEFAULT_SETTINGS)
+        config_settings = {}
+        if isinstance(self.config_data, dict):
+            # Preferred: settings section in mtg_scanner_config.yaml
+            raw = self.config_data.get("settings")
+            if isinstance(raw, dict):
+                config_settings = raw
+            # Also support a separate settings file in cache.
+            settings_file = self.config_data.get("settings_file")
+            if settings_file:
+                candidate = settings_file
+                if not os.path.isabs(candidate):
+                    candidate = os.path.join(self.cache_dir, candidate)
+                if os.path.exists(candidate):
+                    try:
+                        with open(candidate, "r", encoding="utf-8") as f:
+                            file_data = yaml.safe_load(f) or {}
+                        if isinstance(file_data, dict):
+                            # allow either top-level settings or direct keys
+                            nested = file_data.get("settings")
+                            if isinstance(nested, dict):
+                                config_settings = {**nested, **config_settings}
+                            else:
+                                config_settings = {**file_data, **config_settings}
+                    except Exception as e:
+                        print(f"Warning: Failed to load settings file {candidate}: {e}")
+
+        # If no settings in main config, also look for a default settings file.
+        if not config_settings:
+            default_settings_file = os.path.join(self.cache_dir, "mtg_scanner_settings.yaml")
+            if os.path.exists(default_settings_file):
+                try:
+                    with open(default_settings_file, "r", encoding="utf-8") as f:
+                        file_data = yaml.safe_load(f) or {}
+                    if isinstance(file_data, dict):
+                        nested = file_data.get("settings")
+                        config_settings = nested if isinstance(nested, dict) else file_data
+                except Exception as e:
+                    print(f"Warning: Failed to load settings file {default_settings_file}: {e}")
+
+        for key, value in config_settings.items():
+            if key in settings and value is not None:
+                settings[key] = value
+        return settings
+
+    def _load_config_urls(self):
+        config_data = self.config_data or {}
+        if config_data and "commander_urls" in config_data:
+            targets = []
+            for item in config_data["commander_urls"]:
+                if isinstance(item, dict):
+                    targets.append(item)
+                else:
+                    targets.append({"url": item, "bracket": None})
+            return targets
 
         print(f"Warning: {self.config_file} not found or missing 'commander_urls'. Using empty list.")
         return []
@@ -215,7 +308,7 @@ class MTGDeckScanner:
         gc_cache_file = os.path.join(self.cache_dir, "scryfall_game_changers.pkl")
 
         if os.path.exists(gc_cache_file):
-            if time.time() - os.path.getmtime(gc_cache_file) < 7 * 86400:
+            if time.time() - os.path.getmtime(gc_cache_file) < self.game_changer_cache_ttl_seconds:
                 return self._load_cache(gc_cache_file)
 
         print("Fetching latest Game Changers list from Scryfall API...")
@@ -224,9 +317,11 @@ class MTGDeckScanner:
 
         try:
             while url:
-                time.sleep(0.1)
+                time.sleep(self.scryfall_request_delay_seconds)
                 response = requests.get(
-                    url, headers={"User-Agent": "EDH-Builder-Script/1.0"}, timeout=20
+                    url,
+                    headers={"User-Agent": self.user_agent},
+                    timeout=self.scryfall_timeout_seconds,
                 )
                 if response.status_code == 200:
                     data = response.json()
@@ -270,7 +365,7 @@ class MTGDeckScanner:
 
     def _mark_scryfall_cache_dirty(self):
         self._scryfall_cache_dirty += 1
-        if self._scryfall_cache_dirty >= 25:
+        if self._scryfall_cache_dirty >= self.scryfall_cache_flush_every:
             self._save_scryfall_cache()
 
     def _load_snapshots(self):
@@ -556,19 +651,19 @@ class MTGDeckScanner:
         if card_name in self.scryfall_cache:
             return self.scryfall_cache[card_name]
 
-        time.sleep(0.1)
+        time.sleep(self.scryfall_request_delay_seconds)
 
         url = f"https://api.scryfall.com/cards/named?exact={quote(card_name)}"
         try:
             response = requests.get(
-                url, headers={"User-Agent": "EDH-Builder-Script/1.0"}, timeout=20
+                url, headers={"User-Agent": self.user_agent}, timeout=self.scryfall_timeout_seconds
             )
 
             if response.status_code != 200:
-                time.sleep(0.1)
+                time.sleep(self.scryfall_request_delay_seconds)
                 url = f"https://api.scryfall.com/cards/named?fuzzy={quote(card_name)}"
                 response = requests.get(
-                    url, headers={"User-Agent": "EDH-Builder-Script/1.0"}, timeout=20
+                    url, headers={"User-Agent": self.user_agent}, timeout=self.scryfall_timeout_seconds
                 )
 
             if response.status_code == 200:
@@ -644,12 +739,12 @@ class MTGDeckScanner:
                 cards, basics = attempted[url]
                 if cards or sum(basics.values()):
                     valid.append((cards, basics))
-                if len(valid) >= 30:
+                if len(valid) >= self.min_usable_decks:
                     break
             print(f"   -> {time_period}, {min_size}+ players: {len(valid)}/{len(urls)} usable decklists.")
-            if len(valid) >= 30:
+            if len(valid) >= self.min_usable_decks:
                 break
-        if len(valid) < 30:
+        if len(valid) < self.min_usable_decks:
             print(f"Warning: Only {len(valid)} usable decklists found across the maximum range.")
         return urls, valid
 
@@ -774,9 +869,9 @@ class MTGDeckScanner:
         median_nonbasics = round(median(deck_nonbasic_counts))
         # A bounded median is a pragmatic compromise, not a proven mana-base model.
         # Revisit with bracket-appropriate mana sources and modal land/spell usage.
-        target_total_lands = max(28, min(31, median_lands))
+        target_total_lands = max(self.target_lands_min, min(self.target_lands_max, median_lands))
         dynamic_min_instants = round(total_instants_all_decks / valid_deck_count)
-        dynamic_max_instants = dynamic_min_instants + 2
+        dynamic_max_instants = dynamic_min_instants + self.instant_max_overage
 
         if interaction_cards and source_interaction >= fallback_interaction:
             interaction_label = f"{target_min_interaction}+ Interaction (source median: {source_interaction})"
@@ -1098,12 +1193,8 @@ class MTGDeckScanner:
         current_interaction, _ = self._deck_interaction_summary(deck_list)
         effective_interaction = current_interaction + queued_keep_interaction
         if effective_interaction < target_min_interaction:
-            fetch_land_names = {
-                "arid mesa", "bloodstained mire", "flooded strand", "marsh flats",
-                "misty rainforest", "polluted delta", "scalding tarn", "verdant catacombs",
-                "windswept heath", "wooded foothills",
-            }
-            fetchable_subtypes = ("Plains", "Island", "Swamp", "Mountain", "Forest")
+            fetch_land_names = set(self.fetch_land_names)
+            fetchable_subtypes = tuple(self.basic_land_types)
             in_deck_names = {
                 normalize_card(entry.split(" ", 1)[1].rstrip(" *"))
                 for category, entries in deck_list.items()
@@ -1248,7 +1339,7 @@ class MTGDeckScanner:
         basic_types_to_use = [k.capitalize() for k, v in sorted_basics if v > 0]
 
         if not basic_types_to_use:
-            basic_types_to_use = ["Forest", "Island", "Swamp", "Mountain", "Plains", "Wastes"]
+            basic_types_to_use = list(self.basic_types_for_fill)
 
         land_slots = min(slots_remaining, max(0, target_total_lands - current_lands))
         for basic_name in basic_types_to_use:
@@ -1292,12 +1383,8 @@ class MTGDeckScanner:
         # =====================================================================
         # FETCHABLE TARGET SAFETY NET
         # =====================================================================
-        current_fetchables = {"Plains": 0, "Island": 0, "Swamp": 0, "Mountain": 0, "Forest": 0}
-        fetch_land_names = {
-            "arid mesa", "bloodstained mire", "flooded strand", "marsh flats",
-            "misty rainforest", "polluted delta", "scalding tarn", "verdant catacombs",
-            "windswept heath", "wooded foothills",
-        }
+        current_fetchables = {land: 0 for land in self.basic_land_types}
+        fetch_land_names = set(self.fetch_land_names)
 
         for land_entry in deck_list["Land"]:
             parts = land_entry.split(" ", 1)
