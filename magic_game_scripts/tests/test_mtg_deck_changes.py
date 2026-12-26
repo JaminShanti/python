@@ -79,16 +79,17 @@ def test_owned_enough_targets_are_excluded_from_needed_cards(tmp_path):
 
 
 def test_compare_reports_basics_removed_from_recommendation():
-    adds, cuts, basics = module.compare(
+    adds, cuts, basics, deferred = module.compare(
         {"swamp": ("Swamp", 3)},
         {"swamp": ("Swamp", 5), "plains": ("Plains", 2), "mountain": ("Mountain", 1)},
     )
     assert adds == []
     assert cuts == []
     assert basics == [("Mountain", 1, 0), ("Plains", 2, 0), ("Swamp", 5, 3)]
+    assert deferred == []
 
 
-def test_compare_balances_deck_size_with_keep_cards():
+def test_compare_caps_adds_to_slots_freed_with_keep_cards():
     recommended = {
         "swamp": ("Swamp", 4),
         "new a": ("New A", 1),
@@ -102,18 +103,52 @@ def test_compare_balances_deck_size_with_keep_cards():
         "kept": ("Kept", 1),
         "shared": ("Shared", 1),
     }
-    adds, cuts, basics = module.compare(
+    adds, cuts, basics, deferred = module.compare(
         recommended, current, keep={module.normalize("Kept")}
     )
-    assert adds == ["New A", "New B", "New C"]
+    assert adds == ["New A", "New B"]
     assert cuts == ["Old A"]
     assert basics == [("Swamp", 5, 4)]
-    # Equal deck sizes: non-basic adds minus cuts and kept cards offset the basic change.
-    delta = (
-        len(adds) - len(cuts) - 1
-        + sum(want - have for _, have, want in basics)
+    assert deferred == ["New C"]
+    # Add count matches cut count plus net basic land reductions.
+    assert len(adds) == len(cuts) - sum(want - have for _, have, want in basics)
+
+
+def test_build_changes_matches_add_and_cut_counts_with_keep_cards(tmp_path):
+    decks = tmp_path / "moxfield_cache" / "decks"
+    cache = tmp_path / "mtg_scanner_cache"
+    decks.mkdir(parents=True)
+    cache.mkdir()
+    (decks / "test.txt").write_text(
+        "1 Test Commander (SLD) 1\n1 Old Card (M20) 1\n1 Kept Card (M20) 1\n"
+        "1 Shared Card (M20) 1\n5 Swamp (M20) 1\n",
+        encoding="utf-8",
     )
-    assert delta == 0
+    (cache / "recommended_decks.json").write_text(json.dumps({
+        "Test Commander|None": {
+            "commander": "Test Commander",
+            "bracket": None,
+            "updated": "2999-01-01T00:00:00",
+            "deck": {
+                "Commander": ["1 Test Commander"],
+                "Creature": [
+                    "1 New Card A", "1 New Card B", "1 New Card C", "1 Shared Card",
+                ],
+                "Land": ["4 Swamp"],
+            },
+        }
+    }), encoding="utf-8")
+    keep = {"*": {module.normalize("Kept Card")}}
+
+    change = module.build_changes(
+        str(cache / "recommended_decks.json"), str(decks), keep
+    )["Test Commander"]
+
+    assert change["cut"] == ["Old Card"]
+    assert change["basics"] == [{"name": "Swamp", "have": 5, "want": 4}]
+    assert change["add"] == ["New Card A", "New Card B"]
+    assert change["deferred_adds"] == ["New Card C"]
+    assert len(change["add"]) == len(change["cut"]) + 1  # +1 Swamp cut
 
 
 def test_keep_cards_are_not_cut(tmp_path):
