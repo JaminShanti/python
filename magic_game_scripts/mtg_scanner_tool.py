@@ -3,74 +3,602 @@ import json
 import os
 import pickle
 import re
+import shutil
 import time
 from collections import Counter
 from statistics import median
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
 import requests
+import unicodedata
 import yaml
 from playwright.sync_api import sync_playwright
 
 if __package__:
-    from . import mtg_bracket_rules as bracket_rules
-    from .mtg_deck_changes import (
-        build_changes, load_card_data, load_keep_cards, normalize as normalize_card,
-        parse_moxfield_deck, write_needed_cards,
-    )
     from .mtg_deck_scraper import TopDeckDeckScraper
-    from .mtg_interaction import DEFAULT_MIN_INTERACTION, InteractionClassifier
 else:
-    import mtg_bracket_rules as bracket_rules
-    from mtg_deck_changes import (
-        build_changes, load_card_data, load_keep_cards, normalize as normalize_card,
-        parse_moxfield_deck, write_needed_cards,
+    try:
+        from mtg_deck_scraper import TopDeckDeckScraper
+    except ImportError:
+        from magic_game_scripts.mtg_deck_scraper import TopDeckDeckScraper
+
+
+def _deck_changes_module():
+    if __package__:
+        from . import mtg_deck_changes as mod
+    else:
+        try:
+            import mtg_deck_changes as mod
+        except ImportError:
+            from magic_game_scripts import mtg_deck_changes as mod
+    return mod
+
+
+def load_card_data(*args, **kwargs):
+    return _deck_changes_module().load_card_data(*args, **kwargs)
+
+
+def load_keep_cards(*args, **kwargs):
+    return _deck_changes_module().load_keep_cards(*args, **kwargs)
+
+
+def normalize_card(*args, **kwargs):
+    return _deck_changes_module().normalize(*args, **kwargs)
+
+
+def parse_moxfield_deck(*args, **kwargs):
+    return _deck_changes_module().parse_moxfield_deck(*args, **kwargs)
+
+
+def build_changes(*args, **kwargs):
+    return _deck_changes_module().build_changes(*args, **kwargs)
+
+
+def write_needed_cards(*args, **kwargs):
+    return _deck_changes_module().write_needed_cards(*args, **kwargs)
+
+
+
+SAMPLE_CONFIG_PATH = os.path.join(os.path.abspath(os.path.dirname(__file__)), "mtg_scanner_tool.sample.yaml")
+USER_CONFIG_FILENAME = "mtg_scanner_config.yaml"
+
+
+def _default_cache_dir():
+    return os.path.join(os.getenv("CACHE_ROOT", os.path.abspath(os.path.dirname(__file__))), "mtg_scanner_cache")
+
+
+def load_config(cache_dir=None, config_path=None):
+    """Load the config from mtg_scanner_cache, creating it from the sample on first run."""
+    path = config_path or os.path.join(cache_dir or _default_cache_dir(), USER_CONFIG_FILENAME)
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        shutil.copyfile(SAMPLE_CONFIG_PATH, path)
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid config: {path}")
+    return data
+
+
+CONFIG = load_config()
+
+# ---- Bracket rules (merged) ----
+_BRACKET_DEFAULTS = (CONFIG.get("bracket_rules") or {})
+SPELLBOOK_URL = _BRACKET_DEFAULTS["spellbook_url"]
+MAX_GAME_CHANGERS = {str(k): v for k, v in (_BRACKET_DEFAULTS.get("max_game_changers") or {}).items()}
+UNLIMITED = int(_BRACKET_DEFAULTS["unlimited_game_changers"])
+DEFAULT_BRACKET = int(_BRACKET_DEFAULTS["default_bracket"])
+MAX_FAST_MANA_BRACKET_4 = int(_BRACKET_DEFAULTS["max_fast_mana_bracket_4"])
+_GC_CATEGORY_PRIORITY = tuple(_BRACKET_DEFAULTS["game_changer_category_priority"])
+_FASTMANA_ALLOWED_BRACKETS = frozenset(str(b) for b in _BRACKET_DEFAULTS["fastmana_allowed_brackets"])
+
+
+def max_game_changers(bracket):
+    return MAX_GAME_CHANGERS.get(str(bracket), UNLIMITED)
+
+
+def _key(name):
+    name = unicodedata.normalize("NFKD", str(name).rstrip(" *"))
+    name = "".join(ch for ch in name if not unicodedata.combining(ch))
+    return name.split(" // ")[0].strip().lower()
+
+
+normalize_name = _key
+
+
+def _search_paths(cache_dir, filename):
+    return [
+        os.path.join(cache_dir, filename),
+        os.path.join(os.path.abspath(os.path.dirname(__file__)), filename),
+    ]
+
+
+def load_commander_rules(cache_dir, filename="commander_rules.yaml"):
+    """Load local overrides for Game Changers, legality and fast mana."""
+    rules = {
+        "gc_add": set(), "gc_remove": set(), "unbanned": set(),
+        "banned": set(), "avoid_below_4": set(), "permanent_fast_mana": set(),
+        "max_tutors_below_bracket_4": int(_BRACKET_DEFAULTS["max_tutors_below_bracket_4"]),
+    }
+
+    def names(value):
+        return {str(n).strip().lower() for n in (value or []) if n}
+
+    for path in _search_paths(cache_dir, filename):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+        except Exception as e:
+            print(f"Error parsing Commander rules file {path}: {e}")
+            continue
+        gc = data.get("game_changers") or {}
+        rules["gc_add"] = names(gc.get("add"))
+        rules["gc_remove"] = names(gc.get("remove"))
+        rules["unbanned"] = names(data.get("unbanned"))
+        rules["banned"] = names(data.get("banned"))
+        rules["avoid_below_4"] = names(data.get("avoid_below_bracket_4"))
+        rules["permanent_fast_mana"] = names(data.get("permanent_fast_mana"))
+        if data.get("max_tutors_below_bracket_4") is not None:
+            rules["max_tutors_below_bracket_4"] = int(data["max_tutors_below_bracket_4"])
+        break
+    return rules
+
+
+def apply_game_changer_rules(game_changers, rules):
+    return (set(game_changers) | rules["gc_add"]) - rules["gc_remove"]
+
+
+def _load_pickle(path):
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            return pickle.load(f)
+    return None
+
+
+class BracketAuditor:
+    """Checks a decklist against the rules of its bracket using cached data only."""
+
+    def __init__(self, cache_dir):
+        self.rules = load_commander_rules(cache_dir)
+        cached = _load_pickle(os.path.join(cache_dir, "scryfall_game_changers.pkl")) or set()
+        self.game_changers = apply_game_changer_rules(cached, self.rules)
+        self.game_changer_categories = _load_pickle(
+            os.path.join(cache_dir, "scryfall_game_changer_categories.pkl")
+        ) or {}
+        scryfall = _load_pickle(os.path.join(cache_dir, "scryfall_data.pkl")) or {}
+        self.legality = {}
+        for name, data in scryfall.items():
+            if len(data) == 5:
+                self.legality[_key(name)] = data[2]
+                self.legality[_key(data[0])] = data[2]
+
+    def is_game_changer(self, name):
+        return _key(name) in self.game_changers
+
+    def is_fast_mana(self, name):
+        key = _key(name)
+        return key in self.rules["permanent_fast_mana"] or \
+            self.game_changer_categories.get(key) == "fastmana"
+
+    def is_banned(self, name):
+        key = _key(name)
+        if key in self.rules["unbanned"]:
+            return False
+        return key in self.rules["banned"] or self.legality.get(key) is False
+
+    def _estimate(self, commander, card_names):
+        """POST the list to Commander Spellbook; None when the service is unreachable."""
+        payload = {
+            "commanders": [{"card": commander, "quantity": 1}],
+            "main": [{"card": name, "quantity": 1} for name in card_names],
+        }
+        try:
+            response = requests.post(
+                SPELLBOOK_URL,
+                json=payload,
+                timeout=float(_BRACKET_DEFAULTS["spellbook_timeout_seconds"]),
+                headers={"User-Agent": str(_BRACKET_DEFAULTS["user_agent"])},
+            )
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as e:
+            print(f"   -> Commander Spellbook check skipped for {commander}: {e}")
+            return None
+
+    def two_card_combos(self, commander, card_names):
+        """Return [(card, card)] for definite two-card combos in the list."""
+        data = self._estimate(commander, card_names)
+        combos = []
+        for combo in (data or {}).get("combos", []):
+            if combo.get("definitelyTwoCard"):
+                names = tuple(u["card"]["name"] for u in combo["combo"]["uses"])
+                if len(names) == 2:
+                    combos.append(names)
+        return combos
+
+    def spellbook_violations(self, commander, card_names, bracket):
+        """Ask Commander Spellbook about combos, extra turns and mass land denial.
+
+        Returns [] when the service is unreachable.
+        """
+        bracket = str(bracket)
+        if bracket not in MAX_GAME_CHANGERS:
+            return []
+        data = self._estimate(commander, card_names)
+        if data is None:
+            return []
+
+        found = []
+        extra_turns = [c["card"]["name"] for c in data.get("cards", []) if c.get("extraTurn")]
+        if bracket in ("1", "2", "3") and len(extra_turns) > 1:
+            found += [(n, f"Extra turn ({len(extra_turns)} in deck, only 1 allowed)") for n in extra_turns]
+        if bracket in ("1", "2", "3", "4"):
+            found += [
+                (c["card"]["name"], "Mass land denial")
+                for c in data.get("cards", []) if c.get("massLandDenial")
+            ]
+        if bracket in ("1", "2", "3"):
+            for combo in data.get("combos", []):
+                if not combo.get("definitelyTwoCard"):
+                    continue
+                names = [u["card"]["name"] for u in combo["combo"]["uses"]]
+                for name in names:
+                    others = " + ".join(n for n in names if n != name)
+                    found.append((name, f"Two-card combo with {others}"))
+        return found
+
+    def violations(self, card_names, bracket, commander=None, preferred=frozenset()):
+        """Return [(card, reason)] for cards that break the bracket's restrictions.
+
+        When a cap is exceeded only the excess cards are flagged, starting with
+        cards whose normalized name is not in `preferred` (the scanner's picks).
+        """
+        bracket = str(bracket)
+        found = {}
+
+        def flag(card, reason):
+            reasons = found.setdefault(card, [])
+            if reason not in reasons:
+                reasons.append(reason)
+
+        def excess(cards, cap):
+            ordered = sorted(cards, key=lambda c: _key(c) in preferred)
+            return ordered[:max(0, len(cards) - cap)]
+
+        if commander:
+            by_key = {_key(c): c for c in card_names}
+            for card, reason in self.spellbook_violations(commander, card_names, bracket):
+                flag(by_key.get(_key(card), card), reason)
+
+        game_changers = [c for c in card_names if self.is_game_changer(c)]
+        cap = max_game_changers(bracket)
+        if len(game_changers) > cap:
+            reason = (
+                f"Game Changer (Bracket {bracket} allows none)" if cap == 0
+                else f"Game Changer ({len(game_changers)} in deck, Bracket {bracket} allows {cap})"
+            )
+            for card in excess(game_changers, cap):
+                flag(card, reason)
+
+        fast_mana = [c for c in game_changers if self.is_fast_mana(c)]
+        if bracket == "3":
+            for card in fast_mana:
+                flag(card, "Permanent Fast Mana (not allowed in Bracket 3)")
+        elif bracket == "4" and len(fast_mana) > MAX_FAST_MANA_BRACKET_4:
+            for card in excess(fast_mana, MAX_FAST_MANA_BRACKET_4):
+                flag(card, f"Permanent Fast Mana ({len(fast_mana)} in deck, max {MAX_FAST_MANA_BRACKET_4})")
+
+        for card in card_names:
+            if self.is_banned(card):
+                flag(card, "Banned in Commander")
+
+        return sorted((card, "; ".join(reasons)) for card, reasons in found.items())
+
+
+# Compatibility namespace for tests/older code.
+class _BracketRulesNamespace:
+    pass
+
+bracket_rules = _BracketRulesNamespace()
+bracket_rules.SPELLBOOK_URL = SPELLBOOK_URL
+bracket_rules.MAX_GAME_CHANGERS = MAX_GAME_CHANGERS
+bracket_rules.UNLIMITED = UNLIMITED
+bracket_rules.DEFAULT_BRACKET = DEFAULT_BRACKET
+bracket_rules.MAX_FAST_MANA_BRACKET_4 = MAX_FAST_MANA_BRACKET_4
+bracket_rules.max_game_changers = max_game_changers
+bracket_rules._key = _key
+bracket_rules._search_paths = _search_paths
+bracket_rules.load_commander_rules = load_commander_rules
+bracket_rules.apply_game_changer_rules = apply_game_changer_rules
+bracket_rules.BracketAuditor = BracketAuditor
+
+
+# ---- Interaction classifier (merged) ----
+_INTERACTION_DEFAULTS = (CONFIG.get("interaction") or {})
+DEFAULT_CONFIG = dict(_INTERACTION_DEFAULTS)
+
+
+def load_interaction_config(cache_dir=None, config_path=None):
+    """Return the interaction section of the cache config."""
+    return load_config(cache_dir, config_path)["interaction"]
+
+
+def _compile_patterns(patterns):
+    qual = patterns.get("qualifier", "")
+    noun = patterns.get("noun", "")
+
+    def fmt(value):
+        if isinstance(value, list):
+            value = "|".join(value)
+        # Only substitute known placeholders; regex quantifiers like {2} must remain.
+        return str(value).replace("{QUAL}", qual).replace("{NOUN}", noun)
+
+    rules = {}
+    for cat, pat in (patterns.get("rules") or {}).items():
+        rules[cat] = re.compile(fmt(pat))
+    return {
+        "rules": rules,
+        "spot_destroy_exile": re.compile(fmt(patterns["spot_destroy_exile"])),
+        "graveyard_from": re.compile(fmt(patterns["graveyard_from"])),
+        "reminder": re.compile(fmt(patterns["reminder"])),
+        "free_alt": re.compile(fmt(patterns["free_alt"])),
+        "one_sided": re.compile(fmt(patterns["one_sided"])),
+    }
+
+
+_CONFIG = load_interaction_config()
+DEFAULT_MIN_INTERACTION = int(_CONFIG["min_interaction"])
+TAG_CACHE_TTL_SECONDS = int(_CONFIG["tag_cache_ttl_seconds"])
+USER_AGENT = str(_CONFIG["user_agent"])
+CATEGORIES = tuple(_CONFIG["categories"])
+STACK_ROLES = frozenset(_CONFIG["stack_roles"])
+ORACLE_TAG_QUERIES = {k: tuple(v) for k, v in (_CONFIG.get("oracle_tag_queries") or {}).items()}
+EXCLUDED_NON_INTERACTION = frozenset(str(x).lower() for x in (_CONFIG.get("excluded_non_interaction") or []))
+TUTOR_ORACLE_PATTERNS = tuple(_CONFIG.get("tutor_oracle_patterns") or [])
+_PATTERNS = _compile_patterns(_CONFIG.get("patterns") or {})
+_RULES = _PATTERNS["rules"]
+_SPOT_DESTROY_EXILE_RE = _PATTERNS["spot_destroy_exile"]
+_GRAVEYARD_FROM_RE = _PATTERNS["graveyard_from"]
+_REMINDER_RE = _PATTERNS["reminder"]
+_FREE_ALT_RE = _PATTERNS["free_alt"]
+_ONE_SIDED_RE = _PATTERNS["one_sided"]
+_TUTOR_ORACLE_RE = re.compile("|".join(TUTOR_ORACLE_PATTERNS)) if TUTOR_ORACLE_PATTERNS else re.compile(r"$^")
+
+
+def _extract_meta(card):
+    faces = card.get("card_faces")
+    if faces and not card.get("oracle_text"):
+        text = "\n//\n".join(f.get("oracle_text", "") for f in faces)
+        tline = card.get("type_line") or " // ".join(f.get("type_line", "") for f in faces)
+    else:
+        text, tline = card.get("oracle_text", ""), card.get("type_line", "")
+    return {"name": card.get("name", ""), "type_line": tline, "oracle_text": text, "cmc": float(card.get("cmc") or 0)}
+
+
+def _classify(name, meta=None, tags=None):
+    key = normalize_name(name)
+    if key in EXCLUDED_NON_INTERACTION or name.lower() in EXCLUDED_NON_INTERACTION:
+        return (), ""
+    hits = {c for c in CATEGORIES if tags and (key in tags.get(c, ()) or name.lower() in tags.get(c, ()))}
+    source = "scryfall_otag" if hits else "oracle_text"
+    for raw_face in ((meta or {}).get("oracle_text") or "").lower().split("\n//\n"):
+        face = _REMINDER_RE.sub("", raw_face).strip()
+        if not face:
+            continue
+        hits.update(cat for cat, pat in _RULES.items() if pat.search(face))
+        m = _SPOT_DESTROY_EXILE_RE.search(face)
+        if m and not _GRAVEYARD_FROM_RE.search(face[face.rfind(".", 0, m.start()) + 1 : face.find(".", m.end()) if face.find(".", m.end()) != -1 else len(face)]):
+            hits.add("spot_removal")
+        if "overload" in face and not (hits & {"spot_removal", "stack_interaction"}):
+            hits.discard("board_wipe")
+    return tuple(c for c in CATEGORIES if c in hits), (source if hits else "")
+
+
+def classify_card_meta(name, meta=None, tags=None):
+    """Return interaction categories for a card (empty tuple if non-interaction)."""
+    return _classify(name, meta=meta, tags=tags)[0]
+
+
+def is_free_or_cheap_interaction(meta):
+    """True for 0-2 MV spells, lands, or free/alternate-cost spells."""
+    if not meta:
+        return False
+    if "land" in (meta.get("type_line") or "").lower().split(" // ")[0] or float(meta.get("cmc") or 0) <= 2:
+        return True
+    return bool(_FREE_ALT_RE.search((meta.get("oracle_text") or "").lower()))
+
+
+def is_slow_board_wipe(meta, roles):
+    """True for symmetric, non-free sorcery board wipes with MV >= 4."""
+    if not meta or "board_wipe" not in roles or set(roles) & (STACK_ROLES | {"spot_removal", "stax_hate"}):
+        return False
+    text = (meta.get("oracle_text") or "").lower()
+    return (
+        "instant" not in (meta.get("type_line") or "").lower()
+        and "flash" not in text
+        and not is_free_or_cheap_interaction(meta)
+        and not _ONE_SIDED_RE.search(text)
+        and float(meta.get("cmc") or 0) >= 4
     )
-    from mtg_deck_scraper import TopDeckDeckScraper
-    from mtg_interaction import DEFAULT_MIN_INTERACTION, InteractionClassifier
+
+
+class InteractionClassifier:
+    """Lazy, disk-cached classifier backed by Scryfall oracle tags and metadata."""
+
+    def __init__(self, cache_dir, session=None, config_path=None):
+        self.cache_dir, self.session = cache_dir, session or requests
+        self.config = load_interaction_config(cache_dir, config_path=config_path)
+        self.user_agent = str(self.config.get("user_agent", USER_AGENT))
+        self.request_delay = float(self.config["scryfall_request_delay_seconds"])
+        self.request_timeout = float(self.config["scryfall_timeout_seconds"])
+        self.tag_cache_ttl_seconds = int(self.config["tag_cache_ttl_seconds"])
+        self.search_url = str(self.config["scryfall_search_url"])
+        self.collection_url = str(self.config["scryfall_collection_url"])
+        self.oracle_tag_queries = {k: tuple(v) for k, v in (self.config.get("oracle_tag_queries") or {}).items()}
+        self.meta_cache_file = os.path.join(cache_dir, self.config["meta_cache_filename"])
+        self.tags_cache_file = os.path.join(cache_dir, self.config["tags_cache_filename"])
+        self._meta = self._tags = None
+        self._dirty = False
+
+    def _load(self, path, ttl=None):
+        if not os.path.exists(path) or (ttl and time.time() - os.path.getmtime(path) > ttl):
+            return None
+        try:
+            with open(path, "rb") as f:
+                return pickle.load(f)
+        except (OSError, pickle.PickleError, EOFError):
+            return None
+
+    def _save(self, data, path):
+        os.makedirs(self.cache_dir, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(data, f)
+        os.replace(tmp, path)
+
+    def _fetch_tag(self, query):
+        names, url, params = set(), self.search_url, {"q": f"{query} game:paper"}
+        while url:
+            time.sleep(self.request_delay)
+            r = self.session.get(url, params=params, headers={"User-Agent": self.user_agent}, timeout=self.request_timeout)
+            params = None
+            if r.status_code != 200:
+                break
+            data = r.json()
+            for card in data.get("data", []):
+                if n := card.get("name", ""):
+                    names.update((n.lower(), normalize_name(n)))
+            url = data.get("next_page") if data.get("has_more") else None
+        return names
+
+    def _ensure_tags(self):
+        if self._tags is not None:
+            return self._tags
+        cached = self._load(self.tags_cache_file, self.tag_cache_ttl_seconds)
+        if cached and set(self.oracle_tag_queries).issubset(cached):
+            self._tags = cached
+            return self._tags
+        tags = {cat: set() for cat in self.oracle_tag_queries}
+        try:
+            for cat, queries in self.oracle_tag_queries.items():
+                for q in queries:
+                    tags[cat].update(self._fetch_tag(q))
+        except (requests.RequestException, ValueError):
+            pass
+        if any(tags.values()):
+            self._save(tags, self.tags_cache_file)
+            self._tags = tags
+        else:
+            self._tags = self._load(self.tags_cache_file) or tags
+        return self._tags
+
+    def _ensure_meta(self):
+        if self._meta is None:
+            self._meta = self._load(self.meta_cache_file) or {}
+        return self._meta
+
+    def prefetch(self, card_names):
+        """Batch-fetch Scryfall metadata for uncached cards (retrying DFC front faces)."""
+        meta = self._ensure_meta()
+        missing = list(dict.fromkeys(
+            n.rstrip(" *").strip() for n in card_names if normalize_name(n) not in meta
+        ))
+        batch_size = int(self.config["prefetch_batch_size"])
+        for i in range(0, len(missing), batch_size):
+            pending = missing[i : i + batch_size]
+            for attempt in range(2):
+                if not pending:
+                    break
+                try:
+                    time.sleep(self.request_delay)
+                    r = self.session.post(
+                        self.collection_url,
+                        json={"identifiers": [{"name": n} for n in pending]},
+                        headers={"User-Agent": self.user_agent}, timeout=self.request_timeout,
+                    )
+                    if r.status_code != 200:
+                        break
+                    payload = r.json()
+                    for card in payload.get("data", []):
+                        rec = _extract_meta(card)
+                        meta[normalize_name(rec["name"])] = meta[rec["name"].lower()] = rec
+                        self._dirty = True
+                    pending = (
+                        [x["name"].split(" // ")[0].strip() for x in payload.get("not_found", []) if " // " in x.get("name", "")]
+                        if attempt == 0 else []
+                    )
+                except (requests.RequestException, ValueError):
+                    break
+        self.save()
+
+    def save(self):
+        if self._dirty and self._meta is not None:
+            self._save(self._meta, self.meta_cache_file)
+            self._dirty = False
+
+    def get_meta(self, card_name):
+        meta = self._ensure_meta()
+        return meta.get(card_name.lower()) or meta.get(normalize_name(card_name))
+
+    def classify(self, card_name):
+        """Return interaction categories for ``card_name``."""
+        return classify_card_meta(card_name, meta=self.get_meta(card_name), tags=self._ensure_tags())
+
+    def is_tutor(self, card_name):
+        """Return True when the card is a tutor (oracle tag or oracle-text pattern)."""
+        tags = self._ensure_tags()
+        key = normalize_name(card_name)
+        tutor_names = set((tags or {}).get("tutor", ()))
+        if key in tutor_names or card_name.lower() in tutor_names:
+            return True
+        meta = self.get_meta(card_name) or {}
+        text = (meta.get("oracle_text") or "").lower()
+        if not text:
+            return False
+        return bool(_TUTOR_ORACLE_RE.search(text))
+
+    def analyze_cards(self, card_names):
+        """Return the 5-category interaction report dictionary for ``card_names``."""
+        self.prefetch(card_names)
+        tags, by_cat, cards = self._ensure_tags(), {c: 0 for c in CATEGORIES}, []
+        for name in card_names:
+            meta = self.get_meta(name)
+            cats, source = _classify(name, meta=meta, tags=tags)
+            if not cats:
+                continue
+            for c in cats:
+                by_cat[c] += 1
+            cmc = (meta or {}).get("cmc", 0)
+            cards.append({
+                "name": meta["name"] if meta and meta.get("name") else name,
+                "cmc": int(cmc) if float(cmc).is_integer() else cmc,
+                "is_free_or_alt_cost": bool(_FREE_ALT_RE.search(((meta or {}).get("oracle_text") or "").lower())),
+                "categories": list(cats),
+                "source": source,
+                "reason": f"Matched {', '.join(cats)} via {source}.",
+            })
+        return {"total_interaction": len(cards), "by_category": by_cat, "cards": cards}
+
+    def backfill_priority(self, card_name, bracket):
+        """Tie-break key favoring cheap/free stack answers over slow wipes in Brackets 4-5."""
+        roles, meta = set(self.classify(card_name)), self.get_meta(card_name)
+        cheap = 0 if is_free_or_cheap_interaction(meta) else 1
+        stack = 0 if roles & STACK_ROLES else 1
+        if str(bracket) in ("4", "5"):
+            return (1 if is_slow_board_wipe(meta, roles) else 0, stack, cheap)
+        return (0, cheap, stack)
 
 
 class MTGDeckScanner:
-    MAX_FAST_MANA_BRACKET_4 = bracket_rules.MAX_FAST_MANA_BRACKET_4
-    DEFAULT_SETTINGS = {
-        "min_percentage": 0.20,
-        "min_interaction": DEFAULT_MIN_INTERACTION,
-        "min_decks_target": 30,
-        "min_usable_decks": 30,
-        "target_lands_min": 28,
-        "target_lands_max": 31,
-        "instant_max_overage": 2,
-        "topdeck_cache_ttl_days": 7,
-        "game_changer_cache_ttl_days": 7,
-        "scryfall_cache_flush_every": 25,
-        "scryfall_request_delay_seconds": 0.1,
-        "scryfall_timeout_seconds": 20,
-        "user_agent": "EDH-Builder-Script/1.0",
-        "type_order": [
-            "Commander", "Creature", "Artifact", "Enchantment",
-            "Instant", "Sorcery", "Planeswalker", "Land",
-        ],
-        "type_hierarchy": [
-            "Land", "Creature", "Artifact", "Enchantment",
-            "Instant", "Sorcery", "Planeswalker",
-        ],
-        "ui_noise": [
-            "Artifact", "Creature", "Instant", "Sorcery",
-            "Enchantment", "Land", "Planeswalker",
-        ],
-        "basic_land_types": ["Plains", "Island", "Swamp", "Mountain", "Forest"],
-        "basic_types_for_fill": ["Forest", "Island", "Swamp", "Mountain", "Plains", "Wastes"],
-        "fetch_land_names": [
-            "arid mesa", "bloodstained mire", "flooded strand", "marsh flats",
-            "misty rainforest", "polluted delta", "scalding tarn", "verdant catacombs",
-            "windswept heath", "wooded foothills",
-        ],
-    }
+    MAX_FAST_MANA_BRACKET_4 = MAX_FAST_MANA_BRACKET_4
+    DEFAULT_SETTINGS = CONFIG["settings"]
 
     def __init__(
         self,
         cache_dir=None,
-        config_filename="mtg_scanner_config.yaml",
+        config_file=None,
         rules_filename="commander_rules.yaml",
         min_percentage=None,
         min_interaction=None,
@@ -82,7 +610,8 @@ class MTGDeckScanner:
 
         os.makedirs(self.cache_dir, exist_ok=True)
 
-        self.config_file = os.path.join(self.cache_dir, config_filename)
+        self.config_file = config_file or os.path.join(self.cache_dir, USER_CONFIG_FILENAME)
+        self.config_data = load_config(cache_dir=self.cache_dir, config_path=self.config_file)
         self.rules_filename = rules_filename
         self.urls_cache_file = os.path.join(self.cache_dir, "topdeck_urls_cache.pkl")
         self.scryfall_cache_file = os.path.join(self.cache_dir, "scryfall_data.pkl")
@@ -92,8 +621,7 @@ class MTGDeckScanner:
         self.snapshot_file = os.path.join(self.cache_dir, "decklist_snapshots.json")
         self.needed_cards_file = self.card_data_file
 
-        self.config_data = self._load_config_file()
-        self.settings = self._load_settings()
+        self.settings = self.config_data["settings"]
         self.min_percentage = self.settings["min_percentage"] if min_percentage is None else min_percentage
         self.min_interaction = self.settings["min_interaction"] if min_interaction is None else min_interaction
         self.min_decks_target = int(self.settings["min_decks_target"])
@@ -120,6 +648,7 @@ class MTGDeckScanner:
         self.game_changers = self._apply_game_changer_rules(self._fetch_game_changers())
         self._selected_pool = []
         self._combo_blocked = set()
+        self._current_deck_list = None
 
         self.topdeck_cache = self._load_cache(self.urls_cache_file, ttl_seconds=self.topdeck_cache_ttl_seconds)
         self.deck_cache = self._load_cache(self.deck_cache_file)
@@ -134,62 +663,8 @@ class MTGDeckScanner:
         if self.debug:
             print(message)
 
-    def _load_config_file(self):
-        if os.path.exists(self.config_file):
-            try:
-                with open(self.config_file, "r", encoding="utf-8") as f:
-                    data = yaml.safe_load(f) or {}
-                if isinstance(data, dict):
-                    return data
-            except Exception as e:
-                print(f"Error parsing configuration file {self.config_file}: {e}")
-        return {}
-
-    def _load_settings(self):
-        settings = dict(self.DEFAULT_SETTINGS)
-        config_settings = {}
-        if isinstance(self.config_data, dict):
-            # Preferred: settings section in mtg_scanner_config.yaml
-            raw = self.config_data.get("settings")
-            if isinstance(raw, dict):
-                config_settings = raw
-            # Also support a separate settings file in cache.
-            settings_file = self.config_data.get("settings_file")
-            if settings_file:
-                candidate = settings_file
-                if not os.path.isabs(candidate):
-                    candidate = os.path.join(self.cache_dir, candidate)
-                if os.path.exists(candidate):
-                    try:
-                        with open(candidate, "r", encoding="utf-8") as f:
-                            file_data = yaml.safe_load(f) or {}
-                        if isinstance(file_data, dict):
-                            # allow either top-level settings or direct keys
-                            nested = file_data.get("settings")
-                            if isinstance(nested, dict):
-                                config_settings = {**nested, **config_settings}
-                            else:
-                                config_settings = {**file_data, **config_settings}
-                    except Exception as e:
-                        print(f"Warning: Failed to load settings file {candidate}: {e}")
-
-        # If no settings in main config, also look for a default settings file.
-        if not config_settings:
-            default_settings_file = os.path.join(self.cache_dir, "mtg_scanner_settings.yaml")
-            if os.path.exists(default_settings_file):
-                try:
-                    with open(default_settings_file, "r", encoding="utf-8") as f:
-                        file_data = yaml.safe_load(f) or {}
-                    if isinstance(file_data, dict):
-                        nested = file_data.get("settings")
-                        config_settings = nested if isinstance(nested, dict) else file_data
-                except Exception as e:
-                    print(f"Warning: Failed to load settings file {default_settings_file}: {e}")
-
-        for key, value in config_settings.items():
-            if key in settings and value is not None:
-                settings[key] = value
-        return settings
+    def _setting(self, key):
+        return (getattr(self, "settings", None) or CONFIG["settings"])[key]
 
     def _load_config_urls(self):
         config_data = self.config_data or {}
@@ -202,7 +677,7 @@ class MTGDeckScanner:
                     targets.append({"url": item, "bracket": None})
             return targets
 
-        print(f"Warning: {self.config_file} not found or missing 'commander_urls'. Using empty list.")
+        print(f"Warning: {self.config_file} has no 'commander_urls'. Using empty list.")
         return []
 
     def _update_config_url(self, old_url, new_url):
@@ -247,15 +722,38 @@ class MTGDeckScanner:
         return exclusions
 
     def _load_commander_rules(self):
-        return bracket_rules.load_commander_rules(self.cache_dir, self.rules_filename)
+        return load_commander_rules(self.cache_dir, self.rules_filename)
 
     def _apply_game_changer_rules(self, game_changers):
-        return bracket_rules.apply_game_changer_rules(game_changers, self.rules)
+        return apply_game_changer_rules(game_changers, self.rules)
 
     def _is_fast_mana(self, name):
         return self.get_scryfall_data(name)[4] == "fastmana"
 
-    def _is_card_allowed(self, card, scry_data, commander_name, bracket, gc_count, max_gc, verbose=False):
+    def _is_tutor(self, name):
+        classifier = getattr(self, "interaction_classifier", None)
+        if classifier is None or not hasattr(classifier, "is_tutor"):
+            return False
+        try:
+            return bool(classifier.is_tutor(name))
+        except Exception:
+            return False
+
+    def _count_tutors_in_decklist(self, deck_list):
+        return sum(
+            int(entry.split(" ", 1)[0])
+            for entries in (deck_list or {}).values()
+            for entry in entries
+            if self._is_tutor(entry.split(" ", 1)[1].rstrip(" *"))
+        )
+
+    def _max_tutors_for_bracket(self, bracket):
+        if str(bracket) in ("1", "2", "3"):
+            rules = getattr(self, "rules", {}) or {}
+            return int(rules.get("max_tutors_below_bracket_4", 3))
+        return None
+
+    def _is_card_allowed(self, card, scry_data, commander_name, bracket, gc_count, max_gc, verbose=False, tutor_count=None, max_tutors=None):
         """Centralized exclusion and bracket gatekeeper for all card-selection passes."""
         real_name, _, is_legal, is_gc = scry_data[:4]
 
@@ -272,8 +770,8 @@ class MTGDeckScanner:
             return False
 
         if (
-            bracket_rules._key(card) in self._combo_blocked
-            or bracket_rules._key(real_name) in self._combo_blocked
+            _key(card) in self._combo_blocked
+            or _key(real_name) in self._combo_blocked
         ):
             return False
 
@@ -291,9 +789,9 @@ class MTGDeckScanner:
             return False
 
         if is_gc and self._is_fast_mana(real_name):
-            if str(bracket) == "3":
+            if str(bracket) not in {str(b) for b in self._bracket_rule("fastmana_allowed_brackets")}:
                 if verbose:
-                    print(f"   -> Bracket 3 forbids Permanent Fast Mana. Excluded '{card}'.")
+                    print(f"   -> Bracket {bracket} forbids Permanent Fast Mana. Excluded '{card}'.")
                 return False
             if str(bracket) == "4":
                 picked = sum(1 for c in self._selected_pool if self._is_fast_mana(c))
@@ -301,6 +799,17 @@ class MTGDeckScanner:
                     if verbose:
                         print(f"   -> Bracket 4 fast mana cap reached. Excluded '{card}'.")
                     return False
+
+        max_tutors_allowed = self._max_tutors_for_bracket(bracket) if max_tutors is None else max_tutors
+        is_land = "land" in ((scry_data[1] or "").lower())
+        if max_tutors_allowed is not None and not is_land and self._is_tutor(real_name):
+            current_tutors = self._count_tutors_in_decklist(self._current_deck_list) if tutor_count is None else tutor_count
+            if self._current_deck_list is None and tutor_count is None:
+                current_tutors = sum(1 for c in self._selected_pool if self._is_tutor(c))
+            if current_tutors >= max_tutors_allowed:
+                if verbose:
+                    print(f"   -> Bracket {bracket} tutor cap reached ({max_tutors_allowed}). Excluded '{card}'.")
+                return False
 
         return True
 
@@ -313,7 +822,7 @@ class MTGDeckScanner:
 
         print("Fetching latest Game Changers list from Scryfall API...")
         gc_list = set()
-        url = "https://api.scryfall.com/cards/search?q=is:gamechanger"
+        url = self._setting("scryfall_game_changers_url")
 
         try:
             while url:
@@ -365,7 +874,8 @@ class MTGDeckScanner:
 
     def _mark_scryfall_cache_dirty(self):
         self._scryfall_cache_dirty += 1
-        if self._scryfall_cache_dirty >= self.scryfall_cache_flush_every:
+        flush_every = int(getattr(self, "scryfall_cache_flush_every", self._setting("scryfall_cache_flush_every")))
+        if self._scryfall_cache_dirty >= flush_every:
             self._save_scryfall_cache()
 
     def _load_snapshots(self):
@@ -446,18 +956,22 @@ class MTGDeckScanner:
         except (OSError, ValueError, KeyError) as e:
             print(f"   -> Warning: Failed to update needed cards file: {e}")
 
-    def auto_scroll_to_bottom(self, page, max_scrolls=30):
+    def auto_scroll_to_bottom(self, page, max_scrolls=None):
+        if max_scrolls is None:
+            max_scrolls = int(self._setting("auto_scroll_max_scrolls"))
+        wait_ms = int(self._setting("auto_scroll_wait_ms"))
+        load_more_timeout_ms = int(self._setting("auto_scroll_load_more_timeout_ms"))
         last_height = page.evaluate("document.body.scrollHeight")
         for _ in range(max_scrolls):
             page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(wait_ms)
 
             # Click any pagination / "Load More" button if edhtop16 batches at 48 entries
             load_more = page.locator("button:has-text('Load More'), button:has-text('Show More')").first
             if load_more.count() > 0 and load_more.is_visible():
                 try:
-                    load_more.click(timeout=2000)
-                    page.wait_for_timeout(1500)
+                    load_more.click(timeout=load_more_timeout_ms)
+                    page.wait_for_timeout(wait_ms)
                 except Exception:
                     pass
 
@@ -471,8 +985,8 @@ class MTGDeckScanner:
         if commander_url in self.topdeck_cache and not force_refresh:
             return self.topdeck_cache[commander_url]
 
-        page.goto(commander_url, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(2000)
+        page.goto(commander_url, wait_until="domcontentloaded", timeout=int(self._setting("page_load_timeout_ms")))
+        page.wait_for_timeout(int(self._setting("page_wait_ms")))
         self.auto_scroll_to_bottom(page)
 
         all_links = page.evaluate("() => Array.from(document.querySelectorAll('a')).map(a => a.href)")
@@ -483,19 +997,37 @@ class MTGDeckScanner:
         self._save_cache(self.topdeck_cache, self.urls_cache_file)
         return urls
 
-    def _ranked_cards(self, card_counter):
-        """Most popular first; permanents beat instants and sorceries when popularity ties."""
+    def _bracket_rule(self, key):
+        """Read a bracket_rules value from this scanner's config (or the loaded config)."""
+        rules = (getattr(self, "config_data", None) or CONFIG).get("bracket_rules") or _BRACKET_DEFAULTS
+        return rules[key]
+
+    def _game_changer_category_rank(self, card, bracket=None):
+        """Tie-break rank for a card's Game Changer category (lower is better)."""
+        priority = tuple(self._bracket_rule("game_changer_category_priority"))
+        category = getattr(self, "game_changer_categories", {}).get(_key(card))
+        if category == "fastmana" and str(bracket) not in {
+            str(b) for b in self._bracket_rule("fastmana_allowed_brackets")
+        }:
+            return len(priority)
+        try:
+            return priority.index(category)
+        except ValueError:
+            return len(priority)
+
+    def _ranked_cards(self, card_counter, bracket=None):
+        """Most popular first; ties broken by Game Changer category, then permanents."""
         ranked = []
         pending = []
         for card, count in card_counter.most_common():
             if pending and pending[0][1] != count:
-                ranked.extend(self._permanents_first(pending))
+                ranked.extend(self._permanents_first(pending, bracket))
                 pending = []
             pending.append((card, count))
-        ranked.extend(self._permanents_first(pending))
+        ranked.extend(self._permanents_first(pending, bracket))
         return ranked
 
-    def _permanents_first(self, tied):
+    def _permanents_first(self, tied, bracket=None):
         if len(tied) < 2:
             return tied
 
@@ -503,7 +1035,7 @@ class MTGDeckScanner:
             type_line = self.get_scryfall_data(item[0])[1]
             return "Instant" in type_line or "Sorcery" in type_line
 
-        return sorted(tied, key=is_spell)
+        return sorted(tied, key=lambda item: (self._game_changer_category_rank(item[0], bracket), is_spell(item)))
 
     def _card_interaction_roles(self, card_name):
         classifier = getattr(self, "interaction_classifier", None)
@@ -584,8 +1116,8 @@ class MTGDeckScanner:
             combos = auditor.two_card_combos(commander_name, pool)
             changed = False
             for names in combos:
-                keys = {bracket_rules._key(n) for n in names}
-                members = [c for c in pool if bracket_rules._key(c) in keys]
+                keys = {_key(n) for n in names}
+                members = [c for c in pool if _key(c) in keys]
                 if len(members) < 2:
                     continue
                 for card in members:
@@ -612,7 +1144,7 @@ class MTGDeckScanner:
             return lands, spells, gcs
 
         lands, spells, gcs = tally()
-        for card, _ in self._ranked_cards(card_counter):
+        for card, _ in self._ranked_cards(card_counter, bracket):
             if lands >= target_non_basics and spells >= target_spells:
                 break
             if (
@@ -653,7 +1185,8 @@ class MTGDeckScanner:
 
         time.sleep(self.scryfall_request_delay_seconds)
 
-        url = f"https://api.scryfall.com/cards/named?exact={quote(card_name)}"
+        named_url = self._setting("scryfall_named_url")
+        url = f"{named_url}?exact={quote(card_name)}"
         try:
             response = requests.get(
                 url, headers={"User-Agent": self.user_agent}, timeout=self.scryfall_timeout_seconds
@@ -661,7 +1194,7 @@ class MTGDeckScanner:
 
             if response.status_code != 200:
                 time.sleep(self.scryfall_request_delay_seconds)
-                url = f"https://api.scryfall.com/cards/named?fuzzy={quote(card_name)}"
+                url = f"{named_url}?fuzzy={quote(card_name)}"
                 response = requests.get(
                     url, headers={"User-Agent": self.user_agent}, timeout=self.scryfall_timeout_seconds
                 )
@@ -707,12 +1240,7 @@ class MTGDeckScanner:
         )
 
     def _select_recent_decks(self, page, commander_url):
-        search_steps = [
-            ("THREE_MONTHS", 50), ("THREE_MONTHS", 30), ("THREE_MONTHS", 16),
-            ("SIX_MONTHS", 50), ("SIX_MONTHS", 30), ("SIX_MONTHS", 16),
-            ("ONE_YEAR", 50), ("ONE_YEAR", 30), ("ONE_YEAR", 16),
-            ("ALL_TIME", 0),
-        ]
+        search_steps = [tuple(step) for step in self._setting("recent_search_windows")]
         parsed = urlparse(commander_url)
         other_params = [
             (key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
@@ -739,17 +1267,20 @@ class MTGDeckScanner:
                 cards, basics = attempted[url]
                 if cards or sum(basics.values()):
                     valid.append((cards, basics))
-                if len(valid) >= self.min_usable_decks:
+                min_usable = int(getattr(self, "min_usable_decks", self._setting("min_usable_decks")))
+                if len(valid) >= min_usable:
                     break
             print(f"   -> {time_period}, {min_size}+ players: {len(valid)}/{len(urls)} usable decklists.")
-            if len(valid) >= self.min_usable_decks:
+            min_usable = int(getattr(self, "min_usable_decks", self._setting("min_usable_decks")))
+            if len(valid) >= min_usable:
                 break
-        if len(valid) < self.min_usable_decks:
+        min_usable = int(getattr(self, "min_usable_decks", self._setting("min_usable_decks")))
+        if len(valid) < min_usable:
             print(f"Warning: Only {len(valid)} usable decklists found across the maximum range.")
         return urls, valid
 
     def analyze_commander(self, page, commander_url, bracket=None):
-        bracket = bracket or bracket_rules.DEFAULT_BRACKET
+        bracket = bracket or DEFAULT_BRACKET
         name_match = re.search(r"commander/([^?]+)", commander_url)
         commander_name = unquote(name_match.group(1)) if name_match else "Unknown Commander"
 
@@ -869,9 +1400,12 @@ class MTGDeckScanner:
         median_nonbasics = round(median(deck_nonbasic_counts))
         # A bounded median is a pragmatic compromise, not a proven mana-base model.
         # Revisit with bracket-appropriate mana sources and modal land/spell usage.
-        target_total_lands = max(self.target_lands_min, min(self.target_lands_max, median_lands))
+        target_lands_min = int(getattr(self, "target_lands_min", self._setting("target_lands_min")))
+        target_lands_max = int(getattr(self, "target_lands_max", self._setting("target_lands_max")))
+        instant_max_overage = int(getattr(self, "instant_max_overage", self._setting("instant_max_overage")))
+        target_total_lands = max(target_lands_min, min(target_lands_max, median_lands))
         dynamic_min_instants = round(total_instants_all_decks / valid_deck_count)
-        dynamic_max_instants = dynamic_min_instants + self.instant_max_overage
+        dynamic_max_instants = dynamic_min_instants + instant_max_overage
 
         if interaction_cards and source_interaction >= fallback_interaction:
             interaction_label = f"{target_min_interaction}+ Interaction (source median: {source_interaction})"
@@ -944,7 +1478,7 @@ class MTGDeckScanner:
         added_spells = 0
 
         # Pass 1: Primary consensus selection (>= min_percentage)
-        for card, count in self._ranked_cards(card_counter):
+        for card, count in self._ranked_cards(card_counter, bracket):
             if (
                 card in self.ui_noise
                 or card.lower() == commander_name.lower()
@@ -978,7 +1512,7 @@ class MTGDeckScanner:
 
         # Prefer spells appearing in at least 5% of decks, then use rarer eligible spells.
         for minimum_frequency in (0.05, 0):
-            for card, count in self._ranked_cards(card_counter):
+            for card, count in self._ranked_cards(card_counter, bracket):
                 if added_spells >= target_spells:
                     break
                 if (
@@ -1015,6 +1549,7 @@ class MTGDeckScanner:
 
         deck_list = {t: [] for t in self.type_order}
         deck_list["Commander"] = [f"1 {commander_name}"]
+        self._current_deck_list = deck_list
 
         current_count = 1
         for card in high_consensus_pool:
@@ -1058,7 +1593,7 @@ class MTGDeckScanner:
                     print(f"   -> Cut '{card}' (Instant) to meet maximum cap of {dynamic_max_instants}.")
 
             refill_needed = cards_removed
-            for card, _ in self._ranked_cards(card_counter):
+            for card, _ in self._ranked_cards(card_counter, bracket):
                 if refill_needed == 0:
                     break
                 if (
@@ -1096,7 +1631,7 @@ class MTGDeckScanner:
             interaction_needed = max(0, target_min_interaction - current_interaction)
             next_best_instants = []
             eligible_instants = []
-            for card, _ in self._ranked_cards(card_counter):
+            for card, _ in self._ranked_cards(card_counter, bracket):
                 if (
                     card in high_consensus_pool
                     or card in self.ui_noise
@@ -1193,8 +1728,8 @@ class MTGDeckScanner:
         current_interaction, _ = self._deck_interaction_summary(deck_list)
         effective_interaction = current_interaction + queued_keep_interaction
         if effective_interaction < target_min_interaction:
-            fetch_land_names = set(self.fetch_land_names)
-            fetchable_subtypes = tuple(self.basic_land_types)
+            fetch_land_names = set(getattr(self, "fetch_land_names", self._setting("fetch_land_names")))
+            fetchable_subtypes = tuple(getattr(self, "basic_land_types", self._setting("basic_land_types")))
             in_deck_names = {
                 normalize_card(entry.split(" ", 1)[1].rstrip(" *"))
                 for category, entries in deck_list.items()
@@ -1339,7 +1874,7 @@ class MTGDeckScanner:
         basic_types_to_use = [k.capitalize() for k, v in sorted_basics if v > 0]
 
         if not basic_types_to_use:
-            basic_types_to_use = list(self.basic_types_for_fill)
+            basic_types_to_use = list(getattr(self, "basic_types_for_fill", self._setting("basic_types_for_fill")))
 
         land_slots = min(slots_remaining, max(0, target_total_lands - current_lands))
         for basic_name in basic_types_to_use:
@@ -1383,8 +1918,8 @@ class MTGDeckScanner:
         # =====================================================================
         # FETCHABLE TARGET SAFETY NET
         # =====================================================================
-        current_fetchables = {land: 0 for land in self.basic_land_types}
-        fetch_land_names = set(self.fetch_land_names)
+        current_fetchables = {land: 0 for land in getattr(self, "basic_land_types", self._setting("basic_land_types"))}
+        fetch_land_names = set(getattr(self, "fetch_land_names", self._setting("fetch_land_names")))
 
         for land_entry in deck_list["Land"]:
             parts = land_entry.split(" ", 1)
@@ -1534,7 +2069,10 @@ class MTGDeckScanner:
 
         total_cards = sum(int(entry.split(" ", 1)[0]) for entries in deck_list.values() for entry in entries)
         land_count = sum(final_land_counts.values())
-        if total_cards != 100 or not 28 <= land_count <= 31:
+        if (
+            total_cards != self._setting("deck_size")
+            or not self._setting("target_lands_min") <= land_count <= self._setting("target_lands_max")
+        ):
             print(
                 f"Warning: Could not build a complete deck within the land range: "
                 f"{total_cards} cards, {land_count} lands."

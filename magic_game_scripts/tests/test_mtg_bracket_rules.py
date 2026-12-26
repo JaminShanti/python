@@ -3,8 +3,8 @@ from pathlib import Path
 
 
 def load_module():
-    path = Path(__file__).resolve().parents[1] / "mtg_bracket_rules.py"
-    spec = importlib.util.spec_from_file_location("mtg_bracket_rules", path)
+    path = Path(__file__).resolve().parents[1] / "mtg_scanner_tool.py"
+    spec = importlib.util.spec_from_file_location("mtg_scanner_tool", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

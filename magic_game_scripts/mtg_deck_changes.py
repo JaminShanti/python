@@ -17,9 +17,12 @@ from pathlib import Path
 import yaml
 
 try:
-    from .mtg_bracket_rules import DEFAULT_BRACKET, BracketAuditor
+    from .mtg_scanner_tool import DEFAULT_BRACKET, BracketAuditor
 except ImportError:
-    from mtg_bracket_rules import DEFAULT_BRACKET, BracketAuditor
+    try:
+        from mtg_scanner_tool import DEFAULT_BRACKET, BracketAuditor
+    except ImportError:
+        from magic_game_scripts.mtg_scanner_tool import DEFAULT_BRACKET, BracketAuditor
 
 SCRIPT_DIR = Path(__file__).parent
 CARD_DATA_PATH = SCRIPT_DIR / "mtg_scanner_cache" / "card_data.yaml"
@@ -294,17 +297,22 @@ def load_keep_cards(path):
 
 
 def compare(recommended, current, keep=frozenset()):
+    """Return (adds, cuts, basics) so the resulting deck keeps the same size.
+
+    Basic-land changes are reported separately in ``basics`` as (name, have, want).
+    Cards on ``keep`` are left in the current deck instead of being cut.
+    """
     adds, cuts, basics = [], [], []
-    for key, (name, count) in recommended.items():
-        have = current.get(key, (name, 0))[1]
+    for key in set(recommended) | set(current):
+        rec_name, want = recommended.get(key, (None, 0))
+        cur_name, have = current.get(key, (None, 0))
         if key in BASICS:
-            if count != have:
-                basics.append((name, have, count))
-        elif have == 0:
-            adds.append(name)
-    for key, (name, _) in current.items():
-        if key not in BASICS and key not in recommended and key not in keep:
-            cuts.append(name)
+            if want != have:
+                basics.append((rec_name or cur_name, have, want))
+        elif want and not have:
+            adds.append(rec_name)
+        elif have and not want and key not in keep:
+            cuts.append(cur_name)
     return sorted(adds), sorted(cuts), sorted(basics)
 
 

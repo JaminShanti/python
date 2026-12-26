@@ -779,3 +779,33 @@ def test_fetchable_safety_net_cuts_non_interaction_utility_land_first(capsys, tm
     output = capsys.readouterr().out
     assert "1 InteractionLand" in output
     assert "Cut 'InteractionLand'" not in output
+
+
+def test_popularity_ties_break_by_game_changer_category_priority(tmp_path):
+    from collections import Counter
+
+    scanner = _make_bare_scanner(tmp_path, {})
+    scanner.game_changer_categories = {
+        "combo piece": "combo",
+        "tutor card": "tutor",
+        "disruption card": "disruption",
+        "fast mana card": "fastmana",
+        "advantage card": "advantage",
+    }
+    scanner.get_scryfall_data = lambda n: (n, "Instant", True, False, None)
+    tied = Counter({
+        "combo piece": 5,
+        "tutor card": 5,
+        "disruption card": 5,
+        "fast mana card": 5,
+        "advantage card": 5,
+        "plain card": 5,
+    })
+    ranked = [card for card, _ in scanner._ranked_cards(tied, bracket=5)]
+    assert ranked == [
+        "advantage card", "fast mana card", "disruption card",
+        "tutor card", "combo piece", "plain card",
+    ]
+    # Permanent fast mana is not prioritized in brackets where it is forbidden.
+    ranked_b3 = [card for card, _ in scanner._ranked_cards(tied, bracket=3)]
+    assert ranked_b3.index("fast mana card") > ranked_b3.index("combo piece")

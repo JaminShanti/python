@@ -78,6 +78,44 @@ def test_owned_enough_targets_are_excluded_from_needed_cards(tmp_path):
     ]
 
 
+def test_compare_reports_basics_removed_from_recommendation():
+    adds, cuts, basics = module.compare(
+        {"swamp": ("Swamp", 3)},
+        {"swamp": ("Swamp", 5), "plains": ("Plains", 2), "mountain": ("Mountain", 1)},
+    )
+    assert adds == []
+    assert cuts == []
+    assert basics == [("Mountain", 1, 0), ("Plains", 2, 0), ("Swamp", 5, 3)]
+
+
+def test_compare_balances_deck_size_with_keep_cards():
+    recommended = {
+        "swamp": ("Swamp", 4),
+        "new a": ("New A", 1),
+        "new b": ("New B", 1),
+        "new c": ("New C", 1),
+        "shared": ("Shared", 1),
+    }
+    current = {
+        "swamp": ("Swamp", 5),
+        "old a": ("Old A", 1),
+        "kept": ("Kept", 1),
+        "shared": ("Shared", 1),
+    }
+    adds, cuts, basics = module.compare(
+        recommended, current, keep={module.normalize("Kept")}
+    )
+    assert adds == ["New A", "New B", "New C"]
+    assert cuts == ["Old A"]
+    assert basics == [("Swamp", 5, 4)]
+    # Equal deck sizes: non-basic adds minus cuts and kept cards offset the basic change.
+    delta = (
+        len(adds) - len(cuts) - 1
+        + sum(want - have for _, have, want in basics)
+    )
+    assert delta == 0
+
+
 def test_keep_cards_are_not_cut(tmp_path):
     write_fixture(tmp_path)
     keep_file = tmp_path / "keep_cards.yaml"
