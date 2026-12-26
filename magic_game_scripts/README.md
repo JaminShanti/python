@@ -127,10 +127,9 @@ Each scanner run saves the full recommended lists (with counts) to
 cached Moxfield decks and prints the cards to add, cards to cut, and basic-land
 count changes per deck. Add and cut counts match once basic-land changes are
 included: `len(add) == len(cut) - basics_delta`. Kept cards (below) stay in the
-deck and therefore take slots away from adds, so the lowest-ranked recommended
-adds that no longer fit are reported under `deferred_adds` in
-`mtg_scanner_cache\deck_changes.json` and excluded from `needed_cards`. It also
-writes `mtg_scanner_cache\deck_changes.json` and rewrites `needed_cards` in
+deck and therefore take slots away from adds, so only the highest-ranked adds
+that fit are listed and included in `needed_cards`. It also writes
+`mtg_scanner_cache\deck_changes.json` and rewrites `needed_cards` in
 `mtg_scanner_cache\card_data.yaml` with only the recommended cards missing from
 your Moxfield decks; the dip detector and Mighty Meeple scanner read that file.
 The scanner refreshes both at the end of each run.
@@ -157,7 +156,7 @@ List cards you never want suggested as cuts under `keep_cards` in
 `magic_game_scripts\mtg_scanner_cache\card_data.yaml`. Use `all` for every deck,
 or `decks` keyed by the Moxfield cache file name (`marwyn`, `azami`, ...). Kept
 cards still show up if the scanner recommends them; they are just never reported
-under Cut, and any recommended cards they displace are listed as deferred adds.
+under Cut and take slots away from the Add list.
 
 ## Price dip detector
 
