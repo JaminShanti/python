@@ -268,17 +268,29 @@ def load_moxfield_decks(decks_dir):
     return decks
 
 
-def recommended_cards(deck):
-    cards = {}
+def _interleaved_cards(deck):
+    """Yield (name, count) by rank across categories so no category dominates the top."""
+    grouped = []
     for category, entries in deck.items():
         if category == "Commander":
             continue
+        parsed = []
         for entry in entries:
             count, name = entry.split(" ", 1)
-            name = name.rstrip(" *")
-            key = normalize(name)
-            shown, seen = cards.get(key, (name, 0))
-            cards[key] = (shown, seen + int(count))
+            parsed.append((name.rstrip(" *"), int(count)))
+        grouped.append(parsed)
+    for index in range(max((len(group) for group in grouped), default=0)):
+        for group in grouped:
+            if index < len(group):
+                yield group[index]
+
+
+def recommended_cards(deck):
+    cards = {}
+    for name, count in _interleaved_cards(deck):
+        key = normalize(name)
+        shown, seen = cards.get(key, (name, 0))
+        cards[key] = (shown, seen + count)
     return cards
 
 
@@ -296,14 +308,24 @@ def load_keep_cards(path):
     return keep
 
 
-def compare(recommended, current, keep=frozenset()):
-    """Return (adds, cuts, basics) so the resulting deck keeps the same size.
+def _balance_adds(adds, deferred, cuts, basics):
+    """Cap adds to the slots freed by cuts and net basic-land reductions."""
+    basic_delta = sum(want - have for _, have, want in basics)
+    slots = max(0, len(cuts) - basic_delta)
+    pool = list(adds) + list(deferred)
+    return pool[:slots], pool[slots:]
 
-    Basic-land changes are reported separately in ``basics`` as (name, have, want).
-    Cards on ``keep`` are left in the current deck instead of being cut.
+
+def compare(recommended, current, keep=frozenset()):
+    """Return (adds, cuts, basics, deferred) with add and cut slot counts matched.
+
+    Basic-land changes are reported in ``basics`` as (name, have, want) and count
+    toward the freed slots. Cards on ``keep`` stay in the deck, so they reduce the
+    slots available for adds; any recommended adds that no longer fit come back in
+    ``deferred`` in recommendation order (highest priority first).
     """
     adds, cuts, basics = [], [], []
-    for key in set(recommended) | set(current):
+    for key in list(recommended) + [key for key in current if key not in recommended]:
         rec_name, want = recommended.get(key, (None, 0))
         cur_name, have = current.get(key, (None, 0))
         if key in BASICS:
@@ -313,7 +335,10 @@ def compare(recommended, current, keep=frozenset()):
             adds.append(rec_name)
         elif have and not want and key not in keep:
             cuts.append(cur_name)
-    return sorted(adds), sorted(cuts), sorted(basics)
+    basics = sorted(basics)
+    cuts = sorted(cuts)
+    adds, deferred = _balance_adds(adds, [], cuts, basics)
+    return adds, cuts, basics, deferred
 
 
 def build_changes(recommended_file, decks_dir, keep_cards=None, auditor=None):
@@ -330,7 +355,7 @@ def build_changes(recommended_file, decks_dir, keep_cards=None, auditor=None):
             continue
         keep = keep_cards.get("*", set()) | keep_cards.get(deck["file"].lower(), set())
         recommended = recommended_cards(entry["deck"])
-        adds, cuts, basics = compare(recommended, {
+        adds, cuts, basics, deferred = compare(recommended, {
             key: value for key, value in deck["cards"].items() if key != commander
         }, keep)
         scanned = datetime.fromisoformat(entry["updated"])
@@ -345,6 +370,7 @@ def build_changes(recommended_file, decks_dir, keep_cards=None, auditor=None):
             )
             # Rule breakers are cut even when the card is on the keep list.
             cuts = sorted(set(cuts) | {card for card, _ in violations})
+            adds, deferred = _balance_adds(adds, deferred, cuts, basics)
         changes[entry["commander"]] = {
             "deck_file": deck["file"],
             "bracket": bracket,
@@ -353,6 +379,7 @@ def build_changes(recommended_file, decks_dir, keep_cards=None, auditor=None):
             "moxfield_older_than_scan": deck["synced"] < scanned,
             "add": adds,
             "cut": cuts,
+            "deferred_adds": deferred,
             "violations": [{"card": c, "reason": r} for c, r in violations],
             "basics": [{"name": n, "have": h, "want": w} for n, h, w in basics],
         }
@@ -372,8 +399,15 @@ def print_changes(changes):
             continue
         print(f"  Moxfield deck: {change['deck_file']} (synced {change['moxfield_synced']}, "
               f"scanned {change['scanned']})")
+        basic_delta = sum(b["want"] - b["have"] for b in change["basics"])
+        effective_cuts = len(change["cut"]) - basic_delta
         print(f"  Add ({len(change['add'])}): {'; '.join(change['add']) or 'none'}")
-        print(f"  Cut ({len(change['cut'])}): {'; '.join(change['cut']) or 'none'}")
+        print(f"  Cut ({len(change['cut'])}): {'; '.join(change['cut']) or 'none'}"
+              f"  [{effective_cuts} slot{'s' if effective_cuts != 1 else ''} incl. basic lands]")
+        deferred = change.get("deferred_adds") or []
+        if deferred:
+            print(f"  Deferred ({len(deferred)}, kept cards took these slots): "
+                  f"{'; '.join(deferred)}")
         if change.get("bracket"):
             violations = change.get("violations", [])
             print(f"  Bracket {change['bracket']} violations ({len(violations)}): "
