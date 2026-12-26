@@ -1,4 +1,4 @@
-from magic_game_scripts import mtg_interaction as interaction
+from magic_game_scripts import mtg_scanner_tool as interaction
 
 
 def _meta(name, type_line, oracle_text, cmc=1):

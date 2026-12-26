@@ -1,0 +1,239 @@
+# Sample config for mtg_scanner_tool.py (checked in; sits beside mtg_scanner_tool.py).
+# To use the scanner, copy this file to mtg_scanner_cache\mtg_scanner_config.yaml
+# and add your commander_urls there. If mtg_scanner_config.yaml is missing, the
+# first run creates it from this sample.
+# All scanner settings, interaction rules, and bracket rules live in this file;
+# no defaults are hardcoded in the script. Local card overrides stay in
+# mtg_scanner_cache\commander_rules.yaml and mtg_scanner_cache\card_data.yaml.
+
+# commander_urls:
+#   - url: https://edhtop16.com/commander/Example?timePeriod=ONE_YEAR&minEventSize=30
+#     bracket: 4
+#   - https://edhtop16.com/commander/Another_Commander
+
+settings:
+  min_percentage: 0.20
+  min_interaction: 14
+  min_decks_target: 30
+  min_usable_decks: 30
+
+  # Land target is the source median clamped to this range.
+  target_lands_min: 28
+  target_lands_max: 31
+
+  # Instant cap = source average + this overage.
+  instant_max_overage: 2
+
+  # Cache / network behavior.
+  topdeck_cache_ttl_days: 7
+  game_changer_cache_ttl_days: 7
+  scryfall_cache_flush_every: 25
+  scryfall_request_delay_seconds: 0.1
+  scryfall_timeout_seconds: 20
+  user_agent: "EDH-Builder-Script/1.0"
+
+  # Card classification / display order.
+  type_order:
+    - Commander
+    - Creature
+    - Artifact
+    - Enchantment
+    - Instant
+    - Sorcery
+    - Planeswalker
+    - Land
+
+  type_hierarchy:
+    - Land
+    - Creature
+    - Artifact
+    - Enchantment
+    - Instant
+    - Sorcery
+    - Planeswalker
+
+  ui_noise:
+    - Artifact
+    - Creature
+    - Instant
+    - Sorcery
+    - Enchantment
+    - Land
+    - Planeswalker
+
+  basic_land_types:
+    - Plains
+    - Island
+    - Swamp
+    - Mountain
+    - Forest
+
+  basic_types_for_fill:
+    - Forest
+    - Island
+    - Swamp
+    - Mountain
+    - Plains
+    - Wastes
+
+  fetch_land_names:
+    - arid mesa
+    - bloodstained mire
+    - flooded strand
+    - marsh flats
+    - misty rainforest
+    - polluted delta
+    - scalding tarn
+    - verdant catacombs
+    - windswept heath
+    - wooded foothills
+
+  auto_scroll_max_scrolls: 30
+  auto_scroll_wait_ms: 1500
+  auto_scroll_load_more_timeout_ms: 2000
+  page_load_timeout_ms: 30000
+  page_wait_ms: 2000
+
+  scryfall_game_changers_url: "https://api.scryfall.com/cards/search?q=is:gamechanger"
+  scryfall_named_url: "https://api.scryfall.com/cards/named"
+  deck_size: 100
+
+  recent_search_windows:
+    - [THREE_MONTHS, 50]
+    - [THREE_MONTHS, 30]
+    - [THREE_MONTHS, 16]
+    - [SIX_MONTHS, 50]
+    - [SIX_MONTHS, 30]
+    - [SIX_MONTHS, 16]
+    - [ONE_YEAR, 50]
+    - [ONE_YEAR, 30]
+    - [ONE_YEAR, 16]
+    - [ALL_TIME, 0]
+
+interaction:
+  min_interaction: 14
+  tag_cache_ttl_seconds: 604800  # 7 days
+  scryfall_request_delay_seconds: 0.1
+  scryfall_timeout_seconds: 20
+  user_agent: "EDH-Builder-Script/1.0"
+  scryfall_search_url: "https://api.scryfall.com/cards/search"
+  scryfall_collection_url: "https://api.scryfall.com/cards/collection"
+  meta_cache_filename: "scryfall_card_meta.pkl"
+  tags_cache_filename: "scryfall_interaction_tags.pkl"
+  prefetch_batch_size: 75
+
+  categories:
+    - stack_interaction
+    - protection
+    - spot_removal
+    - board_wipe
+    - stax_hate
+
+  stack_roles:
+    - stack_interaction
+    - protection
+
+  oracle_tag_queries:
+    stack_interaction: ["otag:counterspell", "otag:change-target", "otag:stifle"]
+    protection: ["otag:silence", "otag:protects-permanent"]
+    spot_removal: ["otag:edict"]
+    stax_hate: ["otag:rule-of-law", "otag:hatebear", "otag:graveyard-hate"]
+    tutor: ["otag:tutor"]
+
+  excluded_non_interaction:
+    - aetherflux reservoir
+    - archivist of oghma
+    - consecrated sphinx
+    - esper sentinel
+    - faerie mastermind
+    - ledger shredder
+    - mystic remora
+    - pollywog prodigy
+    - rhystic study
+    - smothering tithe
+    - tataru taru
+    - trouble in pairs
+
+  tutor_oracle_patterns:
+    - "\\bsearch your library\\b[^.]*\\b(?:card|cards)\\b"
+    - "\\bsearch your library for\\b"
+
+  patterns:
+    qualifier: "(?:(?:non\\w+|attacking|blocking|tapped|untapped|legendary|mono\\w+|face-down|colorless|multicolored|activated|triggered)\\s+)*"
+    noun: "(?:artifacts?|enchantments?|creatures?|planeswalkers?|permanents?|spells?|lands?|nonland|nonbasic)(?:(?:,\\s*|\\s+(?:or|and/or)\\s+)(?:artifacts?|enchantments?|creatures?|planeswalkers?|permanents?|spells?|lands?))*"
+    rules:
+      stack_interaction:
+        - "\\bcounter target (?:spell|activated|triggered|noncreature|creature|instant|sorcery|artifact|enchantment|legendary|planeswalker)"
+        - "\\bcounter that spell\\b"
+        - "\\bchange the target of target (?:spell|activated|triggered|ability)"
+        - "\\bchoose new targets for target spell\\b"
+        - "\\bexile (?:target|any number of target) spells?\\b"
+      protection:
+        - "\\b(?:your opponents|opponents|players) can't cast spells (?:during|this turn)\\b"
+        - "\\byou can't lose the game\\b"
+        - "\\bspells you control can't be countered\\b"
+        - "\\bcan't be countered by (?:blue|black|red|white|green)\\b"
+        - "\\bcan't be the target of spells or abilities your opponents control\\b"
+        - "\\b(?:target (?:creature|permanent)|(?:creatures|permanents) you control|all creatures|you and permanents you control|you) (?:gains?|have) (?:hexproof|indestructible|shroud|protection from)\\b[^.]*\\buntil end of turn\\b"
+        - "\\bphases? out\\b"
+      stax_hate:
+        - "\\b(?:your opponents|opponents|players|each player) can't (?:cast|search|draw more than)\\b"
+        - "\\bif an opponent would search a library\\b"
+        - "\\b(?:permanent|creature|artifact) cards in graveyards\\b[^.]*\\bcan't enter\\b"
+        - "\\bdon't cause abilities to trigger\\b"
+        - "\\bnonbasic lands are mountains\\b"
+        - "\\bcosts? \\{\\d+\\} more to cast\\b"
+        - "\\bactivated abilities of (?:artifacts|creatures|planeswalkers|enchantments|lands|sources with the chosen name)(?:, (?:and |or )?(?:artifacts|creatures|planeswalkers|enchantments|lands))* (?:and (?:artifacts|creatures|planeswalkers|enchantments|lands) )?can't be activated\\b"
+        - "\\bif no mana was spent to cast it, counter that spell\\b"
+        - "\\bexile (?:all|target player's|each opponent's|each player's) graveyards?\\b"
+        - "\\bexile up to \\w+ target cards? from (?:a|an opponent's|target player's) graveyard\\b"
+        - "\\bputs? all the cards from (?:their|target player's) graveyard on the bottom of their library\\b"
+      spot_removal:
+        - "\\btarget creature gets -(?:\\d+|x)/-(?:\\d+|x)\\b"
+        - "\\bwhenever a creature deals damage to you, destroy it\\b"
+        - "\\b(?:each|target) (?:opponent|player) sacrifices (?:a|an|one|two|three|x) (?:(?:non\\w+|attacking|tapped|legendary)\\s+)*(?:creature|planeswalker|permanent|artifact|enchantment|nonland)"
+        - "\\bdeals? (?:\\d+|x) damage (?:divided as you choose )?(?:to|among) (?:any number of |up to \\w+ )?(?:any target|target (?:(?:attacking|blocking|tapped|untapped|nonflying|flying|non\\w+)\\s+)*(?:creature|planeswalker)(?! it's blocking))"
+        - "\\breturn (?:up to \\w+ )?target {QUAL}{NOUN}[^.]*?\\bto (?:its|their) owner's hand\\b"
+      board_wipe:
+        - "\\b(?:destroy|exile) (?:all|each) (?:(?:non\\w+|attacking|tapped|other|face-down)\\s+)*(?:creatures|nonland|artifacts|enchantments|permanents)\\b"
+        - "\\ball creatures get -(?:\\d+|x)/-(?:\\d+|x)\\b"
+        - "\\bdeals? (?:\\d+|x) damage to each creature\\b"
+        - "\\breturn all (?:nonland )?permanents(?: you don't control)? to their owners' hands\\b"
+        - "\\boverload\\s+\\{[^}]+\\}"
+    spot_destroy_exile: "\\b(?:destroy|exile) (?:up to \\w+ )?target {QUAL}{NOUN}\\b(?! (?:card )?from (?:a|your|target player's|an opponent's) graveyard)"
+    graveyard_from: "\\bcard\\b[^.]*\\bfrom (?:a|your|an opponent's|target player's) graveyard\\b"
+    reminder: "\\([^)]*\\)"
+    free_alt:
+      - "\\brather than pay this spell's mana cost\\b"
+      - "\\bwithout paying this spell's mana cost\\b"
+      - "\\bif you control a commander, you may cast this spell\\b"
+      - "\\bif an opponent (?:has )?cast three or more spells\\b"
+      - "\\bif you control a (?:plains|island|swamp|mountain|forest)\\b[^.]*without paying"
+      - "\\bpay \\d+ life rather than pay\\b"
+      - "\\bexile a (?:white|blue|black|red|green) card from your hand\\b"
+    one_sided:
+      - "\\byou don't control\\b"
+      - "\\boverload\\b"
+      - "\\bwith mana value \\d+ or less\\b"
+
+bracket_rules:
+  max_game_changers:
+    "1": 0
+    "2": 0
+    "3": 3
+    "4": 6
+  unlimited_game_changers: 100
+  default_bracket: 5
+  max_fast_mana_bracket_4: 3
+  max_tutors_below_bracket_4: 3
+  # Tie-break order for Game Changer categories (popularity ties only).
+  game_changer_category_priority:
+    - advantage
+    - fastmana
+    - disruption
+    - tutor
+    - combo
+  fastmana_allowed_brackets: ["4", "5"]
+  spellbook_url: "https://backend.commanderspellbook.com/estimate-bracket"
+  spellbook_timeout_seconds: 60
+  user_agent: "EDH-Builder-Script/1.0"
