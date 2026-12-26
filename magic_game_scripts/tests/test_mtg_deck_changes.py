@@ -79,17 +79,16 @@ def test_owned_enough_targets_are_excluded_from_needed_cards(tmp_path):
 
 
 def test_compare_reports_basics_removed_from_recommendation():
-    adds, cuts, basics, deferred = module.compare(
+    adds, cuts, basics = module.compare(
         {"swamp": ("Swamp", 3)},
         {"swamp": ("Swamp", 5), "plains": ("Plains", 2), "mountain": ("Mountain", 1)},
     )
     assert adds == []
     assert cuts == []
     assert basics == [("Mountain", 1, 0), ("Plains", 2, 0), ("Swamp", 5, 3)]
-    assert deferred == []
 
 
-def test_compare_caps_adds_to_slots_freed_with_keep_cards():
+def test_compare_returns_candidate_adds_in_recommendation_order():
     recommended = {
         "swamp": ("Swamp", 4),
         "new a": ("New A", 1),
@@ -103,15 +102,12 @@ def test_compare_caps_adds_to_slots_freed_with_keep_cards():
         "kept": ("Kept", 1),
         "shared": ("Shared", 1),
     }
-    adds, cuts, basics, deferred = module.compare(
+    adds, cuts, basics = module.compare(
         recommended, current, keep={module.normalize("Kept")}
     )
-    assert adds == ["New A", "New B"]
+    assert adds == ["New A", "New B", "New C"]
     assert cuts == ["Old A"]
     assert basics == [("Swamp", 5, 4)]
-    assert deferred == ["New C"]
-    # Add count matches cut count plus net basic land reductions.
-    assert len(adds) == len(cuts) - sum(want - have for _, have, want in basics)
 
 
 def test_build_changes_matches_add_and_cut_counts_with_keep_cards(tmp_path):
@@ -147,7 +143,7 @@ def test_build_changes_matches_add_and_cut_counts_with_keep_cards(tmp_path):
     assert change["cut"] == ["Old Card"]
     assert change["basics"] == [{"name": "Swamp", "have": 5, "want": 4}]
     assert change["add"] == ["New Card A", "New Card B"]
-    assert change["deferred_adds"] == ["New Card C"]
+    assert "deferred_adds" not in change
     assert len(change["add"]) == len(change["cut"]) + 1  # +1 Swamp cut
 
 
