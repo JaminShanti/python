@@ -35,18 +35,24 @@
   <text x="450" y="365" text-anchor="middle">needed_cards.txt (adds / cuts)</text>
   <line x1="450" y1="260" x2="450" y2="318" stroke="#555" marker-end="url(#a)"/>
 
-  <rect x="80" y="440" width="270" height="70" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
-  <text x="215" y="465" text-anchor="middle" font-weight="bold">5. mtg_dip_detector.py</text>
-  <text x="215" y="485" text-anchor="middle">price dips on needed cards</text>
-  <text x="215" y="500" text-anchor="middle">PDF with "For Deck" column</text>
+  <rect x="30" y="440" width="260" height="70" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
+  <text x="160" y="465" text-anchor="middle" font-weight="bold">5. mtg_dip_detector.py</text>
+  <text x="160" y="485" text-anchor="middle">price dips on needed cards</text>
+  <text x="160" y="500" text-anchor="middle">PDF with "For Deck" column</text>
 
-  <rect x="550" y="440" width="270" height="70" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
-  <text x="685" y="465" text-anchor="middle" font-weight="bold">5. review_mighty_meeple.py</text>
-  <text x="685" y="485" text-anchor="middle">store stock for needed cards</text>
-  <text x="685" y="500" text-anchor="middle">"Needed for: deck" + cart links</text>
+  <rect x="320" y="440" width="260" height="70" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
+  <text x="450" y="465" text-anchor="middle" font-weight="bold">5. review_mighty_meeple.py</text>
+  <text x="450" y="485" text-anchor="middle">store stock for needed cards</text>
+  <text x="450" y="500" text-anchor="middle">"Needed for: deck" + cart links</text>
 
-  <path d="M450,380 L450,410 L215,410 L215,438" fill="none" stroke="#555" marker-end="url(#a)"/>
-  <path d="M450,380 L450,410 L685,410 L685,438" fill="none" stroke="#555" marker-end="url(#a)"/>
+  <rect x="610" y="440" width="260" height="70" rx="8" fill="#e3f2fd" stroke="#1976d2"/>
+  <text x="740" y="465" text-anchor="middle" font-weight="bold">5. tcgplayer_variant_scanner.py</text>
+  <text x="740" y="485" text-anchor="middle">delivered listing prices</text>
+  <text x="740" y="500" text-anchor="middle">CSV + Mass Entry links</text>
+
+  <path d="M450,380 L450,410 L160,410 L160,438" fill="none" stroke="#555" marker-end="url(#a)"/>
+  <path d="M450,380 L450,410 L450,438" fill="none" stroke="#555" marker-end="url(#a)"/>
+  <path d="M450,380 L450,410 L740,410 L740,438" fill="none" stroke="#555" marker-end="url(#a)"/>
 
   <rect x="30" y="190" width="240" height="70" rx="8" fill="#fce4ec" stroke="#c2185b"/>
   <text x="150" y="215" text-anchor="middle" font-weight="bold">4. Edit decks on Moxfield</text>
