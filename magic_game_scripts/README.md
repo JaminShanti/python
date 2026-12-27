@@ -132,7 +132,11 @@ that fit are listed and included in `needed_cards`. It also writes
 `mtg_scanner_cache\deck_changes.yaml` and rewrites `needed_cards` in
 `mtg_scanner_cache\card_data.yaml` with only the recommended cards missing from
 your Moxfield decks; the dip detector and Mighty Meeple scanner read that file.
-The scanner refreshes both at the end of each run.
+The scanner refreshes both at the end of each run. It also syncs
+`purchase_targets` in `card_data.yaml`: cards that drop out of the change report
+are marked `skip_card: true` (`skip_reason: not_needed`) so the buying scripts
+stop shopping for them, and they resume automatically if they become needed
+again. Price limits and exclusion rules are kept.
 
 Moxfield is edited by hand: scan, review the changes, edit the decks on
 Moxfield, run `moxfield_deck_downloader.py`, then run this tool again. Applied
@@ -223,6 +227,9 @@ targets:
   - name: Sol Ring
     max_price: 15
 ```
+
+Cards outside `needed_cards` are skipped by the sync described above; use
+`--card` to shop for a specific card even if it is not currently needed.
 
 Run it from the repository root:
 

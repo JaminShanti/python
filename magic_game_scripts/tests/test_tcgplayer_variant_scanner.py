@@ -114,6 +114,21 @@ def test_owned_enough_targets_are_not_scanned(tmp_path):
     assert scanned == ["Needed Card"]
 
 
+def test_skipped_targets_are_not_scanned(tmp_path):
+    s = make_scanner(tmp_path, targets=[
+        {"name": "Removed Card", "max_price": 50.0, "skip_card": True,
+         "skip_reason": "not_needed", "source": "deck_changes"},
+        {"name": "Needed Card", "max_price": 50.0},
+    ])
+    scanned = []
+    s.scan_card = lambda card: scanned.append(card["name"]) or []
+    s.close = lambda: None
+
+    s.run()
+
+    assert scanned == ["Needed Card"]
+
+
 def test_interactive_pick_and_quit_saves_state(tmp_path, monkeypatch):
     s = make_scanner(tmp_path, treatment_keywords=[], targets=[
         {"name": "Sol Ring", "max_price": 50.0},
@@ -137,6 +152,30 @@ def test_interactive_pick_and_quit_saves_state(tmp_path, monkeypatch):
     state = s._io(s.state_path)
     assert state["processed_targets"] == [selected[0]["card_name"]]
     assert len(state["selected_rows"]) == 1
+
+
+def test_interactive_state_drops_cards_no_longer_needed(tmp_path, monkeypatch):
+    s = make_scanner(tmp_path, treatment_keywords=[], targets=[
+        {"name": "Dropped Card", "max_price": 50.0, "skip_card": True,
+         "skip_reason": "not_needed"},
+        {"name": "Needed Card", "max_price": 50.0},
+    ])
+    s._io(s.cache_path, write_data={
+        "search::needed card": [{"productId": 4, "productName": "Needed Card", "setName": "Commander"}],
+        "listings::4": [{"price": 3.0, "shippingPrice": 1.0, "language": "Japanese",
+                         "condition": "Near Mint", "printing": "Normal"}],
+    })
+    s._io(s.state_path, write_data={
+        "processed_targets": ["Dropped Card"],
+        "selected_rows": [{"card_name": "Dropped Card", "total_price": 9.0}],
+    })
+    monkeypatch.setattr("builtins.input", lambda _: "q")
+
+    selected = s.run(cache_only=True, interactive=True)
+    assert selected == []
+    state = s._io(s.state_path)
+    assert state["selected_rows"] == []
+    assert state["processed_targets"] == []
 
 
 def test_excludes_art_series_sets(tmp_path):

@@ -106,6 +106,7 @@ class TCGplayerVariantScanner:
         self.deck_printings = defaultdict(list)
         self.needed_decks = defaultdict(list)
         self.only_names = None
+        self.force_names = set()
         self._playwright = self._browser = self._page = None
         self._blocked = False
         self.force = False
@@ -178,7 +179,7 @@ class TCGplayerVariantScanner:
         label = f"{card['set_name']} ({card['set']}) #{card['cn']}"
         return label + {"foil": " foil", "etched": " etched"}.get(card["finish"], "")
 
-    def import_decklist(self, filepath, default_max=50.0):
+    def import_decklist(self, filepath, default_max=50.0, source=None):
         if isinstance(filepath, (list, tuple)):
             lines = filepath
         else:
@@ -203,7 +204,10 @@ class TCGplayerVariantScanner:
             if match := re.match(r'^(?:(?:\d+)x?\s+)?([^\(\*\[]+)', line):
                 c_name = match.group(1).strip()
                 if c_name and c_name.lower() not in existing:
-                    self.targets.append({"name": c_name, "max_price": default_max})
+                    target = {"name": c_name, "max_price": default_max}
+                    if source:
+                        target["source"] = source
+                    self.targets.append(target)
                     existing.add(c_name.lower())
                     added += 1
         if added:
@@ -779,10 +783,17 @@ class TCGplayerVariantScanner:
     def _run_interactive(self, eligible, cheapest_remaining=False):
         """Scan cards in a background thread while prompting the user on ready cards."""
         state = self._io(self.state_path, default={})
-        processed = list(state.get("processed_targets", []))
+        active = {c["name"].lower() for c in eligible}
+        processed = [n for n in state.get("processed_targets", []) if n.lower() in active]
         processed_set = set(processed)
-        selected = list(state.get("selected_rows", []))
-        pending = [c for c in eligible if c["name"] not in processed_set]
+        selected = [r for r in state.get("selected_rows", [])
+                    if str(r.get("card_name", "")).lower() in active]
+        if len(processed) != len(state.get("processed_targets", [])) or \
+                len(selected) != len(state.get("selected_rows", [])):
+            self._io(self.state_path, write_data={
+                "processed_targets": processed, "selected_rows": selected,
+            })
+        pending = [c for c in eligible if c["name"].lower() not in processed_set]
         if not pending:
             print("\nAll eligible target cards have already been reviewed in the current state.")
             return selected
@@ -922,8 +933,10 @@ class TCGplayerVariantScanner:
         eligible = [
             card for card in self.targets
             if (self.only_names is None or card["name"].lower() in self.only_names)
-            and not card.get("skip_card")
             and not card.get("owned_enough")
+            and (not card.get("skip_card")
+                 or (card.get("skip_reason") == "not_needed"
+                     and card["name"].lower() in self.force_names))
         ]
         if interactive:
             return self._run_interactive(eligible, cheapest_remaining=cheapest_remaining)
@@ -981,7 +994,7 @@ def main(argv=None):
         scanner.import_decklist(args.decklist)
     else:
         if scanner.needed_cards:
-            scanner.import_decklist([f"1 {name}" for name in scanner.needed_cards])
+            scanner.import_decklist([f"1 {name}" for name in scanner.needed_cards], source="deck_changes")
         scanner.load_needed_decks()
         if not args.all_decks:
             scanner.only_names = set(scanner.needed_decks)
@@ -989,6 +1002,7 @@ def main(argv=None):
         scanner.import_moxfield_decks(add_targets=args.all_decks)
     if args.card:
         scanner.only_names = {c.lower() for c in args.card}
+        scanner.force_names = set(scanner.only_names)
     interactive = args.cheapest or args.review or (sys.stdin.isatty() and not args.no_review and not args.from_cache)
     if interactive:
         scanner.run(force=args.force, cache_only=args.from_cache, interactive=True,

@@ -3,7 +3,8 @@
 Moxfield is edited by hand, so the workflow is: scan, review the changes this
 script reports, edit Moxfield, re-run moxfield_deck_downloader.py, then run this
 again. The cards still missing from Moxfield become the shared needed-cards
-list that the dip detector and Mighty Meeple scanner watch.
+list that the dip detector and Mighty Meeple scanner watch. Purchase targets
+are synced to that list so cards that drop out of the change report are skipped.
 """
 import argparse
 import os
@@ -394,9 +395,50 @@ def build_changes(recommended_file, decks_dir, keep_cards=None, auditor=None):
     return changes
 
 
+def _sync_purchase_targets(data, needed):
+    """Make the current deck-change adds the active shopping list.
+
+    Targets that drop out of `needed_cards` are marked `skip_card: true` with
+    `skip_reason: not_needed`, keeping their price and exclusion settings so
+    they resume if they become needed again. Explicit user skips (without that
+    reason) are preserved.
+    """
+    owned_enough = {
+        target["name"].casefold()
+        for target in data["purchase_targets"]
+        if target["owned_enough"]
+    }
+    active = [name for name in needed if name.casefold() not in owned_enough]
+    active_keys = {name.casefold() for name in active}
+
+    by_key = {target["name"].casefold(): target for target in data["purchase_targets"]}
+    for key, target in by_key.items():
+        if key in active_keys:
+            if target.get("skip_reason") == "not_needed":
+                target["skip_card"] = False
+                target.pop("skip_reason", None)
+                target.setdefault("source", "deck_changes")
+        elif not target.get("skip_card"):
+            target["skip_card"] = True
+            target["skip_reason"] = "not_needed"
+
+    for name in active:
+        if name.casefold() not in by_key:
+            target = {"name": name, "max_price": 50.0, "source": "deck_changes"}
+            data["purchase_targets"].append(target)
+            by_key[name.casefold()] = target
+
+    data["needed_cards"] = active
+    return data
+
+
 def write_needed_cards(changes, needed_file):
     needed = sorted({name for c in changes.values() for name in c.get("add", [])}, key=str.lower)
-    return save_needed_cards(needed, needed_file)
+    if Path(needed_file).suffix.lower() == ".txt":
+        return save_needed_cards(needed, needed_file)
+    data = load_card_data(needed_file)
+    _sync_purchase_targets(data, needed)
+    return save_card_data(data, needed_file)["needed_cards"]
 
 
 def print_changes(changes):

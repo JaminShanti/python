@@ -58,6 +58,66 @@ def test_main_rewrites_needed_cards_from_missing_cards(tmp_path, capsys):
     assert "Add (1): New Card" in capsys.readouterr().out
 
 
+def test_targets_removed_from_deck_changes_are_skipped(tmp_path):
+    card_data = tmp_path / "card_data.yaml"
+    module.save_card_data({
+        "needed_cards": ["Dropped Card", "Kept Card"],
+        "purchase_targets": [
+            {"name": "Dropped Card", "max_price": 12.0, "source": "deck_changes"},
+            {"name": "Kept Card", "max_price": 20.0, "source": "deck_changes"},
+            {"name": "Old Manual Pick", "max_price": 8.0},
+        ],
+    }, card_data)
+
+    needed = module.write_needed_cards({
+        "Deck": {"add": ["Kept Card", "New Card"]}
+    }, card_data)
+
+    targets = {t["name"]: t for t in module.load_purchase_targets(card_data)}
+    assert needed == ["Kept Card", "New Card"]
+    assert targets["Dropped Card"]["skip_card"] is True
+    assert targets["Dropped Card"]["skip_reason"] == "not_needed"
+    assert targets["Dropped Card"]["max_price"] == 12.0
+    assert targets["Old Manual Pick"]["skip_card"] is True
+    assert targets["Old Manual Pick"]["skip_reason"] == "not_needed"
+    assert targets["Old Manual Pick"]["max_price"] == 8.0
+    assert targets["Kept Card"]["skip_card"] is False
+    assert targets["New Card"]["source"] == "deck_changes"
+    assert targets["New Card"]["skip_card"] is False
+
+
+def test_explicit_user_skip_is_not_overridden(tmp_path):
+    card_data = tmp_path / "card_data.yaml"
+    module.save_card_data({
+        "needed_cards": [],
+        "purchase_targets": [{"name": "Kept Card", "max_price": 20.0, "skip_card": True}],
+    }, card_data)
+
+    module.write_needed_cards({"Deck": {"add": ["Kept Card"]}}, card_data)
+
+    target = module.load_purchase_targets(card_data)[0]
+    assert target["skip_card"] is True
+    assert "skip_reason" not in target
+
+
+def test_returning_deck_change_target_is_resumed(tmp_path):
+    card_data = tmp_path / "card_data.yaml"
+    module.save_card_data({
+        "needed_cards": ["New Card"],
+        "purchase_targets": [
+            {"name": "Returning Card", "max_price": 9.0, "source": "deck_changes",
+             "skip_card": True, "skip_reason": "not_needed"},
+        ],
+    }, card_data)
+
+    module.write_needed_cards({"Deck": {"add": ["Returning Card"]}}, card_data)
+
+    target = module.load_purchase_targets(card_data)[0]
+    assert target["skip_card"] is False
+    assert "skip_reason" not in target
+    assert target["max_price"] == 9.0
+
+
 def test_owned_enough_targets_are_excluded_from_needed_cards(tmp_path):
     card_data = tmp_path / "card_data.yaml"
     module.save_card_data({
