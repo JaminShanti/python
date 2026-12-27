@@ -6,9 +6,9 @@ import warnings
 from pathlib import Path
 from requests.exceptions import RequestsDependencyWarning
 if __package__:
-    from .mtg_deck_changes import load_card_data
+    from .mtg_deck_changes import load_card_data, load_yaml_data
 else:
-    from mtg_deck_changes import load_card_data
+    from mtg_deck_changes import load_card_data, load_yaml_data
 warnings.filterwarnings("ignore", category=RequestsDependencyWarning)
 from bs4 import BeautifulSoup
 from tqdm import tqdm
@@ -232,12 +232,9 @@ class MTGDipDetector:
 
     def _get_needed_decks(self):
         """Map needed card names to the decks that want them, from the scanner's change report."""
-        path = Path(self.card_data_file).with_name("deck_changes.json")
+        path = Path(self.card_data_file).with_name("deck_changes.yaml")
         decks = {}
-        try:
-            changes = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return decks
+        changes = load_yaml_data(path)
         for commander, change in changes.items():
             for name in change.get("add", []):
                 decks.setdefault(name.split(" // ")[0].strip().lower(), []).append(commander.split(",")[0])

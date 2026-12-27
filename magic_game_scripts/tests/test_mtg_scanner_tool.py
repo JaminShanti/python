@@ -1,6 +1,7 @@
 from magic_game_scripts import mtg_scanner_tool as module
 from pathlib import Path
 import pytest
+import yaml
 
 def test_imports():
     assert module is not None
@@ -417,7 +418,7 @@ def test_analyze_commander_bounds_data_driven_land_target(capsys, tmp_path, sour
     scanner.min_percentage = 0.2
     scanner.debug = False
     scanner._scryfall_cache_dirty = 0
-    scanner.snapshot_file = str(tmp_path / "snapshots.json")
+    scanner.snapshot_file = str(tmp_path / "snapshots.yaml")
     cards = ([f"Land {i}" for i in range(source_lands)] + [f"Instant {i}" for i in range(14)]
              + [f"Creature {i}" for i in range(99 - source_lands - 14)])
     alternative = cards[:-10] + [f"Creature Alternative {i}" for i in range(10)]
@@ -447,7 +448,7 @@ def test_analyze_commander_keeps_nonbasic_lands_when_basics_fill_target(capsys, 
     scanner.min_percentage = 0.2
     scanner.debug = False
     scanner._scryfall_cache_dirty = 0
-    scanner.snapshot_file = str(tmp_path / "snapshots.json")
+    scanner.snapshot_file = str(tmp_path / "snapshots.yaml")
     cards = ([f"Land {i}" for i in range(6)] + [f"Instant {i}" for i in range(8)]
              + [f"Creature {i}" for i in range(55)])
     scanner._select_recent_decks = lambda page, url: (
@@ -461,7 +462,7 @@ def test_analyze_commander_keeps_nonbasic_lands_when_basics_fill_target(capsys, 
     assert "### Land (31)" in output
     assert "25 Swamp" in output
     assert "1 Land 0" in output
-    saved = module.json.loads((tmp_path / "recommended_decks.json").read_text(encoding="utf-8"))
+    saved = yaml.safe_load((tmp_path / "recommended_decks.yaml").read_text(encoding="utf-8"))
     assert "25 Swamp" in saved["Test|5"]["deck"]["Land"]
 
 
@@ -476,7 +477,7 @@ def test_analyze_commander_warns_instead_of_overfilling_lands(capsys, tmp_path):
     scanner.min_percentage = 0.2
     scanner.debug = False
     scanner._scryfall_cache_dirty = 0
-    scanner.snapshot_file = str(tmp_path / "snapshots.json")
+    scanner.snapshot_file = str(tmp_path / "snapshots.yaml")
     cards = [f"Land {i}" for i in range(28)] + ["Creature 1"]
     scanner._select_recent_decks = lambda page, url: (
         ["deck"], [(cards, {})]
@@ -526,7 +527,7 @@ def test_auto_scroll_stops_after_maximum_attempts(capsys):
 def test_find_new_cards_reports_additions_after_first_run(monkeypatch, tmp_path):
     monkeypatch.setenv("CACHE_ROOT", str(tmp_path))
     scanner = module.MTGDeckScanner.__new__(module.MTGDeckScanner)
-    scanner.snapshot_file = str(tmp_path / "snapshots.json")
+    scanner.snapshot_file = str(tmp_path / "snapshots.yaml")
 
     first = {"Creature": ["1 Old Card"], "Land": ["1 Forest"]}
     assert scanner._find_new_cards("Cmdr|None", first) is None
@@ -540,7 +541,7 @@ def _make_bare_scanner(tmp_path, interaction_map, min_interaction=12):
     scanner = module.MTGDeckScanner.__new__(module.MTGDeckScanner)
     scanner.cache_dir = str(tmp_path)
     scanner.card_data_file = str(tmp_path / "card_data.yaml")
-    scanner.snapshot_file = str(tmp_path / "snapshots.json")
+    scanner.snapshot_file = str(tmp_path / "snapshots.yaml")
     scanner.type_order = [
         "Commander", "Creature", "Artifact", "Enchantment",
         "Instant", "Sorcery", "Planeswalker", "Land",

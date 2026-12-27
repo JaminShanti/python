@@ -14,8 +14,8 @@
 
   <rect x="330" y="60" width="240" height="70" rx="8" fill="#fff3e0" stroke="#f57c00"/>
   <text x="450" y="85" text-anchor="middle" font-weight="bold">mtg_scanner_cache/</text>
-  <text x="450" y="105" text-anchor="middle">recommended_decks.json</text>
-  <text x="450" y="120" text-anchor="middle">decklist_snapshots.json</text>
+  <text x="450" y="105" text-anchor="middle">recommended_decks.yaml</text>
+  <text x="450" y="120" text-anchor="middle">decklist_snapshots.yaml</text>
   <line x1="270" y1="95" x2="328" y2="95" stroke="#555" marker-end="url(#a)"/>
 
   <rect x="630" y="60" width="240" height="70" rx="8" fill="#e8f5e9" stroke="#388e3c"/>
@@ -31,7 +31,7 @@
   <path d="M750,130 L750,225 L572,225" fill="none" stroke="#555" marker-end="url(#a)"/>
 
   <rect x="330" y="320" width="240" height="60" rx="8" fill="#fff3e0" stroke="#f57c00"/>
-  <text x="450" y="345" text-anchor="middle" font-weight="bold">deck_changes.json</text>
+  <text x="450" y="345" text-anchor="middle" font-weight="bold">deck_changes.yaml</text>
   <text x="450" y="365" text-anchor="middle">needed_cards.txt (adds / cuts)</text>
   <line x1="450" y1="260" x2="450" y2="318" stroke="#555" marker-end="url(#a)"/>
 

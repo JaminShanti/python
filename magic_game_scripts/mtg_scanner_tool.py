@@ -1,5 +1,4 @@
 import argparse
-import json
 import os
 import pickle
 import re
@@ -56,6 +55,14 @@ def build_changes(*args, **kwargs):
 
 def write_needed_cards(*args, **kwargs):
     return _deck_changes_module().write_needed_cards(*args, **kwargs)
+
+
+def load_yaml_data(*args, **kwargs):
+    return _deck_changes_module().load_yaml_data(*args, **kwargs)
+
+
+def save_yaml_data(*args, **kwargs):
+    return _deck_changes_module().save_yaml_data(*args, **kwargs)
 
 
 
@@ -618,7 +625,7 @@ class MTGDeckScanner:
         self.deck_cache_file = os.path.join(self.cache_dir, "topdeck_deck_data.pkl")
         self.card_data_file = os.path.join(self.cache_dir, "card_data.yaml")
         self.excluded_file = self.card_data_file
-        self.snapshot_file = os.path.join(self.cache_dir, "decklist_snapshots.json")
+        self.snapshot_file = os.path.join(self.cache_dir, "decklist_snapshots.yaml")
         self.needed_cards_file = self.card_data_file
 
         self.settings = self.config_data["settings"]
@@ -879,11 +886,7 @@ class MTGDeckScanner:
             self._save_scryfall_cache()
 
     def _load_snapshots(self):
-        try:
-            with open(self.snapshot_file, encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
+        return load_yaml_data(self.snapshot_file)
 
     def _find_new_cards(self, snapshot_key, deck_list):
         """Return cards absent from the previous run's list and save the current list.
@@ -900,9 +903,8 @@ class MTGDeckScanner:
         previous = snapshots.get(snapshot_key)
         snapshots[snapshot_key] = sorted(current)
         try:
-            with open(self.snapshot_file, "w", encoding="utf-8") as f:
-                json.dump(snapshots, f, indent=2)
-        except OSError as e:
+            save_yaml_data(self.snapshot_file, snapshots)
+        except (OSError, yaml.YAMLError) as e:
             print(f"   -> Warning: Failed to save decklist snapshot: {e}")
         if previous is None:
             return None
@@ -910,12 +912,8 @@ class MTGDeckScanner:
 
     def _save_recommended_deck(self, commander_name, bracket, deck_list):
         """Persist the full recommended list (with counts) for other scripts to read."""
-        path = os.path.join(os.path.dirname(self.snapshot_file), "recommended_decks.json")
-        try:
-            with open(path, encoding="utf-8") as f:
-                decks = json.load(f)
-        except (OSError, ValueError):
-            decks = {}
+        path = os.path.join(os.path.dirname(self.snapshot_file), "recommended_decks.yaml")
+        decks = load_yaml_data(path)
         decks = {
             key: value for key, value in decks.items()
             if value.get("commander") != commander_name
@@ -927,9 +925,8 @@ class MTGDeckScanner:
             "deck": {category: entries for category, entries in deck_list.items() if entries},
         }
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(decks, f, indent=2, ensure_ascii=False)
-        except OSError as e:
+            save_yaml_data(path, decks)
+        except (OSError, yaml.YAMLError) as e:
             print(f"   -> Warning: Failed to save recommended deck: {e}")
 
     def _refresh_needed_cards(self):
@@ -939,7 +936,7 @@ class MTGDeckScanner:
         """
         base_dir = os.path.dirname(self.cache_dir)
         decks_dir = os.path.join(base_dir, "moxfield_cache", "decks")
-        recommended_file = os.path.join(self.cache_dir, "recommended_decks.json")
+        recommended_file = os.path.join(self.cache_dir, "recommended_decks.yaml")
         if not os.path.isdir(decks_dir) or not os.path.exists(recommended_file):
             return
         try:
@@ -949,11 +946,10 @@ class MTGDeckScanner:
                 auditor=bracket_rules.BracketAuditor(self.cache_dir),
             )
             needed = write_needed_cards(changes, self.needed_cards_file)
-            with open(os.path.join(self.cache_dir, "deck_changes.json"), "w", encoding="utf-8") as f:
-                json.dump(changes, f, indent=2, ensure_ascii=False)
+            save_yaml_data(os.path.join(self.cache_dir, "deck_changes.yaml"), changes)
             print(f"\n{len(needed)} recommended cards are missing from your Moxfield decks; "
                   f"run mtg_deck_changes.py for per-deck adds and cuts.")
-        except (OSError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError, yaml.YAMLError) as e:
             print(f"   -> Warning: Failed to update needed cards file: {e}")
 
     def auto_scroll_to_bottom(self, page, max_scrolls=None):

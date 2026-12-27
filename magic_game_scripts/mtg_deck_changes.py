@@ -6,7 +6,6 @@ again. The cards still missing from Moxfield become the shared needed-cards
 list that the dip detector and Mighty Meeple scanner watch.
 """
 import argparse
-import json
 import os
 import re
 import unicodedata
@@ -137,6 +136,22 @@ def _read_yaml(path):
     if not path.exists():
         return None
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def load_yaml_data(path, default=None):
+    """Load a dict-shaped YAML cache file, falling back when missing or malformed."""
+    fallback = {} if default is None else default
+    try:
+        loaded = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return fallback
+    return loaded if isinstance(loaded, dict) else fallback
+
+
+def save_yaml_data(path, data):
+    """Write a cache data structure as readable YAML."""
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
 
 
 def _read_legacy_data(legacy_paths):
@@ -339,7 +354,7 @@ def compare(recommended, current, keep=frozenset()):
 def build_changes(recommended_file, decks_dir, keep_cards=None, auditor=None):
     keep_cards = keep_cards or {}
     with open(recommended_file, encoding="utf-8") as f:
-        scans = json.load(f)
+        scans = yaml.safe_load(f) or {}
     decks = load_moxfield_decks(decks_dir)
     changes = {}
     for entry in scans.values():
@@ -416,7 +431,7 @@ def main(argv=None, base_dir=None):
     parser.add_argument("--deck", help="only show decks whose commander contains this text")
     args = parser.parse_args(argv)
 
-    recommended_file = os.path.join(scanner_cache, "recommended_decks.json")
+    recommended_file = os.path.join(scanner_cache, "recommended_decks.yaml")
     if not os.path.exists(recommended_file):
         print(f"No recommendations found at {recommended_file}. Run mtg_scanner_tool.py first.")
         return 1
@@ -428,8 +443,7 @@ def main(argv=None, base_dir=None):
         BracketAuditor(scanner_cache),
     )
     needed = write_needed_cards(changes, os.path.join(scanner_cache, "card_data.yaml"))
-    with open(os.path.join(scanner_cache, "deck_changes.json"), "w", encoding="utf-8") as f:
-        json.dump(changes, f, indent=2, ensure_ascii=False)
+    save_yaml_data(os.path.join(scanner_cache, "deck_changes.yaml"), changes)
 
     shown = {
         commander: change for commander, change in changes.items()

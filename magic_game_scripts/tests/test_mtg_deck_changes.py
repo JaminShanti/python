@@ -1,5 +1,3 @@
-import json
-
 import magic_game_scripts.mtg_deck_changes as module
 import yaml
 
@@ -14,7 +12,7 @@ def write_fixture(base):
         "1 Fíli and Kíli, Joyous (LTR) 7\n9 Mountain (MDD) 298\n",
         encoding="utf-8",
     )
-    (cache / "recommended_decks.json").write_text(json.dumps({
+    (cache / "recommended_decks.yaml").write_text(yaml.safe_dump({
         "Test Commander|None": {
             "commander": "Test Commander",
             "bracket": None,
@@ -25,14 +23,14 @@ def write_fixture(base):
                 "Land": ["7 Mountain"],
             },
         }
-    }), encoding="utf-8")
+    }, sort_keys=False), encoding="utf-8")
 
 
 def test_build_changes_reports_adds_cuts_and_basics(tmp_path):
     write_fixture(tmp_path)
 
     changes = module.build_changes(
-        str(tmp_path / "mtg_scanner_cache" / "recommended_decks.json"),
+        str(tmp_path / "mtg_scanner_cache" / "recommended_decks.yaml"),
         str(tmp_path / "moxfield_cache" / "decks"),
     )["Test Commander"]
 
@@ -54,7 +52,9 @@ def test_main_rewrites_needed_cards_from_missing_cards(tmp_path, capsys):
     assert module.main([], base_dir=str(tmp_path)) == 0
 
     assert yaml.safe_load(card_data.read_text(encoding="utf-8"))["needed_cards"] == ["New Card"]
-    assert (tmp_path / "mtg_scanner_cache" / "deck_changes.json").exists()
+    assert yaml.safe_load(
+        (tmp_path / "mtg_scanner_cache" / "deck_changes.yaml").read_text(encoding="utf-8")
+    )["Test Commander"]["add"] == ["New Card"]
     assert "Add (1): New Card" in capsys.readouterr().out
 
 
@@ -120,7 +120,7 @@ def test_build_changes_matches_add_and_cut_counts_with_keep_cards(tmp_path):
         "1 Shared Card (M20) 1\n5 Swamp (M20) 1\n",
         encoding="utf-8",
     )
-    (cache / "recommended_decks.json").write_text(json.dumps({
+    (cache / "recommended_decks.yaml").write_text(yaml.safe_dump({
         "Test Commander|None": {
             "commander": "Test Commander",
             "bracket": None,
@@ -133,11 +133,11 @@ def test_build_changes_matches_add_and_cut_counts_with_keep_cards(tmp_path):
                 "Land": ["4 Swamp"],
             },
         }
-    }), encoding="utf-8")
+    }, sort_keys=False), encoding="utf-8")
     keep = {"*": {module.normalize("Kept Card")}}
 
     change = module.build_changes(
-        str(cache / "recommended_decks.json"), str(decks), keep
+        str(cache / "recommended_decks.yaml"), str(decks), keep
     )["Test Commander"]
 
     assert change["cut"] == ["Old Card"]
@@ -153,7 +153,7 @@ def test_keep_cards_are_not_cut(tmp_path):
     keep_file.write_text("decks:\n  test:\n    - old card\n", encoding="utf-8")
 
     changes = module.build_changes(
-        str(tmp_path / "mtg_scanner_cache" / "recommended_decks.json"),
+        str(tmp_path / "mtg_scanner_cache" / "recommended_decks.yaml"),
         str(tmp_path / "moxfield_cache" / "decks"),
         module.load_keep_cards(str(keep_file)),
     )["Test Commander"]

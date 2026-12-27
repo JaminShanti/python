@@ -9,9 +9,13 @@ except ImportError:
     sync_playwright = None
 
 if __package__:
-    from .mtg_deck_changes import CARD_DATA_PATH, load_needed_cards, load_purchase_targets, save_purchase_targets
+    from .mtg_deck_changes import (
+        CARD_DATA_PATH, load_needed_cards, load_purchase_targets, load_yaml_data, save_purchase_targets,
+    )
 else:
-    from mtg_deck_changes import CARD_DATA_PATH, load_needed_cards, load_purchase_targets, save_purchase_targets
+    from mtg_deck_changes import (
+        CARD_DATA_PATH, load_needed_cards, load_purchase_targets, load_yaml_data, save_purchase_targets,
+    )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -49,11 +53,9 @@ class MTGMightyMeepleScanner:
 
     def load_needed_decks(self):
         """Map each needed card to the decks that want it, from the scanner's change report."""
-        path = Path(__file__).parent / "mtg_scanner_cache" / "deck_changes.json"
+        path = Path(__file__).parent / "mtg_scanner_cache" / "deck_changes.yaml"
         self.needed_decks = defaultdict(list)
-        if not path.exists():
-            return
-        for commander, change in json.loads(path.read_text(encoding="utf-8")).items():
+        for commander, change in load_yaml_data(path).items():
             for name in change.get("add", []):
                 self.needed_decks[name.lower()].append(commander.split(",")[0])
 

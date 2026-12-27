@@ -84,7 +84,7 @@ removals, forced legality and the Permanent Fast Mana list over Scryfall, which
 can lag announcements. Setting `CACHE_ROOT` moves
 the scanner's `mtg_scanner_cache` under that directory. Each
 run saves the final list per commander and bracket in
-`mtg_scanner_cache\decklist_snapshots.json`; later runs print a
+`mtg_scanner_cache\decklist_snapshots.yaml`; later runs print a
 "New Since Last Run" section at the top of the list with cards that were not in
 the previous run (nothing is shown on the first run). The companion
 `mtg_deck_scraper.py` is used by the scanner and is not a standalone CLI.
@@ -123,13 +123,13 @@ python .\magic_game_scripts\mtg_deck_changes.py --deck magda
 ```
 
 Each scanner run saves the full recommended lists (with counts) to
-`mtg_scanner_cache\recommended_decks.json`. This tool compares them with the
+`mtg_scanner_cache\recommended_decks.yaml`. This tool compares them with the
 cached Moxfield decks and prints the cards to add, cards to cut, and basic-land
 count changes per deck. Add and cut counts match once basic-land changes are
 included: `len(add) == len(cut) - basics_delta`. Kept cards (below) stay in the
 deck and therefore take slots away from adds, so only the highest-ranked adds
 that fit are listed and included in `needed_cards`. It also writes
-`mtg_scanner_cache\deck_changes.json` and rewrites `needed_cards` in
+`mtg_scanner_cache\deck_changes.yaml` and rewrites `needed_cards` in
 `mtg_scanner_cache\card_data.yaml` with only the recommended cards missing from
 your Moxfield decks; the dip detector and Mighty Meeple scanner read that file.
 The scanner refreshes both at the end of each run.
@@ -168,7 +168,7 @@ The detector downloads MTGJSON data and checks staples and historical prices.
 Cards in `needed_cards` in `mtg_scanner_cache\card_data.yaml` (the recommended
 cards missing from your Moxfield decks) get relaxed thresholds and a `NEEDED`
 source; the report's `For Deck` column names the decks that want each one, using
-`deck_changes.json`. Cards listed as `old card -> replacement` in
+`deck_changes.yaml`. Cards listed as `old card -> replacement` in
 `excluded_cards` in `mtg_scanner_cache\card_data.yaml` are also tracked with relaxed thresholds
 and shown as `PRICE_WATCH`. Add `# price watch` to a standalone excluded card to
 track it too; plain standalone exclusions are ignored by price tracking.
