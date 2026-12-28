@@ -169,16 +169,22 @@ python .\magic_game_scripts\mtg_dip_detector.py
 ```
 
 The detector downloads MTGJSON data and checks staples and historical prices.
+Every reported card must be a real drop (at least 25% and $1.00 off its high).
 Cards in `needed_cards` in `mtg_scanner_cache\card_data.yaml` (the recommended
-cards missing from your Moxfield decks) get relaxed thresholds and a `NEEDED`
-source; the report's `For Deck` column names the decks that want each one, using
-`deck_changes.yaml`. Cards listed as `old card -> replacement` in
-`excluded_cards` in `mtg_scanner_cache\card_data.yaml` are also tracked with relaxed thresholds
-and shown as `PRICE_WATCH`. Add `# price watch` to a standalone excluded card to
-track it too; plain standalone exclusions are ignored by price tracking.
-It stores data in `mtg_cache` and writes reports and TCGplayer import lists to
+cards missing from your Moxfield decks) get a `NEEDED` source; the report's
+`For Deck` column names the decks that want each one, using `deck_changes.yaml`.
+Cards listed as `old card -> replacement` in `excluded_cards` in
+`mtg_scanner_cache\card_data.yaml` are shown as `PRICE_WATCH`. Add `# price watch`
+to a standalone excluded card to track it too; plain standalone exclusions are
+ignored by price tracking.
+It stores data in `mtg_cache` and writes reports and TCGplayer mass-entry lists to
 `mtg_dip_output`, both relative to this directory regardless of the current
-working directory. It can use substantial disk space and network bandwidth.
+working directory. The `TCG PID` column and `TCGplayer_Import_*.txt` use the exact
+TCGplayer numeric product ID (`qty-pid`) from MTGJSON so borderless, extended art,
+and other alternative printings are matched instead of the default name-based
+printing, and the console prints ready-to-paste Mass Entry links. Dips without a
+TCGplayer product ID are left out of the mass-entry list. It can use substantial
+disk space and network bandwidth.
 
 ## Mighty Meeple inventory
 

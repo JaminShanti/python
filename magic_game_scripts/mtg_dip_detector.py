@@ -1,5 +1,7 @@
 import gzip, json, logging, os, pickle, re
+from collections import Counter
 from datetime import datetime, timedelta
+from urllib.parse import quote
 import numpy as np, pandas as pd, requests
 import yaml
 import warnings
@@ -26,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 class MTGDipDetector:
-    def __init__(self, cache_dir=None, output_dir=None, high_window=45, min_dip=40.0,
+    def __init__(self, cache_dir=None, output_dir=None, high_window=45, min_dip=25.0,
                  min_drop=1.00, min_set_age=60, min_historical_high=4.00):
         base_dir = Path(__file__).resolve().parent
         self.cache_dir = os.path.abspath(cache_dir if cache_dir is not None else base_dir / 'mtg_cache')
@@ -73,7 +75,7 @@ class MTGDipDetector:
         if os.path.exists(cache):
             mtime = datetime.fromtimestamp(os.path.getmtime(cache))
             if (datetime.now() - mtime) < timedelta(hours=24):
-                with open(cache, 'r') as f:
+                with open(cache, 'r', encoding='utf-8') as f:
                     d = json.load(f)
                     return set(d['top16']), set(d['rec'])
 
@@ -81,8 +83,11 @@ class MTGDipDetector:
         t16, rec = set(), set()
         self._fast_harvest("https://edhtop16.com/staples", t16)
         self._fast_harvest("https://edhrec.com/top", rec)
-        with open(cache, 'w') as f:
-            json.dump({'top16': list(t16), 'rec': list(rec)}, f)
+        if t16 and rec:
+            with open(cache, 'w', encoding='utf-8') as f:
+                json.dump({'top16': list(t16), 'rec': list(rec)}, f)
+        else:
+            logger.warning("Staples harvest incomplete; not caching empty results.")
         return t16, rec
 
     def _get_json(self, url, filename):
@@ -95,22 +100,47 @@ class MTGDipDetector:
 
         logger.info(f"Downloading {filename}...")
         r = self.session.get(url + ".gz", stream=True)
-        with open(gz, 'wb') as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024): f.write(chunk)
-        with gzip.open(gz, 'rt', encoding='utf-8') as f:
-            d = json.load(f).get("data", {})
+        try:
+            r.raise_for_status()
+            with open(gz, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024): f.write(chunk)
+            with gzip.open(gz, 'rt', encoding='utf-8') as f:
+                d = json.load(f).get("data", {})
+        except Exception:
+            if os.path.exists(gz):
+                os.remove(gz)
+            raise
         with open(bin, 'wb') as f:
             pickle.dump(d, f)
         return d
 
     def generate_tcg_import(self, df):
-        fname = os.path.join(self.output_dir, f"TCGplayer_Import_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.txt") # Save to output_dir
+        """Write exact TCGplayer product IDs (qty-pid) for Mass Entry.
+
+        Name-based imports resolve to the default printing, missing borderless,
+        extended art, showcase, and other alternate-product treatments.
+        """
+        fname = os.path.join(self.output_dir, f"TCGplayer_Import_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.txt")
+        counts = Counter()
+        missing = []
+        for _, row in df.iterrows():
+            pid = str(row.get("TCG PID") or "").strip()
+            if pid.isdigit():
+                counts[pid] += 1
+            else:
+                missing.append(row["Card Name"])
+        if not counts:
+            logger.warning("No TCGplayer product IDs available for mass entry.")
+            return
+        lines = [f"{qty}-{pid}" for pid, qty in counts.items()]
         with open(fname, 'w', encoding='utf-8') as f:
-            for name in df['Card Name'].unique():
-                clean = name.split(' // ')[0].strip()
-                clean = clean.replace('’', "'").replace('“', '"').replace('”', '"')
-                f.write(f"1 {clean}\n")
-        logger.info(f"TCGplayer import saved: {fname}")
+            f.write("\n".join(lines) + "\n")
+        for i, chunk in enumerate([lines[j:j + 40] for j in range(0, len(lines), 40)], 1):
+            url = f"https://www.tcgplayer.com/massentry?productline=Magic&c={quote('||'.join(chunk), safe='|-')}"
+            print(f"Mass Entry Link {i} ({len(chunk)} printings):\n{url}")
+        logger.info(f"TCGplayer mass entry list saved: {fname}")
+        if missing:
+            logger.warning(f"Skipped {len(missing)} dips without a TCGplayer product ID: {', '.join(missing)}")
 
     def generate_pdf(self, df):
         if not HAS_MATPLOTLIB:
@@ -120,81 +150,82 @@ class MTGDipDetector:
         pdf_f = os.path.join(self.output_dir, f"MTG_Dips_{ts}.pdf")
         png_f = os.path.join(self.output_dir, f"MTG_Dips_{ts}.png")
 
-        # Table layout calculations
-        row_h, head_h, title_h, foot_h = 0.35, 0.4, 0.15, 0.05
-        total_h = (len(df) * row_h) + head_h + title_h + foot_h
+        # Table layout calculations (header/footer space reserved in inches so
+        # title text never overlaps the table regardless of row count)
+        row_h, head_h, header_h, footer_h = 0.35, 0.4, 0.9, 0.35
+        total_h = (len(df) * row_h) + head_h + header_h + footer_h
 
         # Use a dark background and modern font
-        plt.style.use('dark_background')
-        plt.rcParams['font.family'] = 'sans-serif'
-        plt.rcParams['font.size'] = 11
+        with plt.style.context('dark_background'):
+            plt.rcParams['font.family'] = 'sans-serif'
+            plt.rcParams['font.size'] = 11
 
-        fig, ax = plt.subplots(figsize=(12, total_h), facecolor='#1a1a1a')
-        ax.axis('off')
+            fig, ax = plt.subplots(figsize=(12, total_h), facecolor='#1a1a1a')
+            ax.axis('off')
 
-        # Prepare dataframe for display
-        pdf_df = df.copy()
-        pdf_df['Price'] = pdf_df['Price'].map('${:,.2f}'.format)
-        pdf_df['High Ref'] = pdf_df['High Ref'].map('${:,.2f}'.format)
-        pdf_df['Dip %'] = pdf_df['Dip %'].map('{:.1f}%'.format)
+            # Prepare dataframe for display
+            pdf_df = df.copy()
+            pdf_df['Price'] = pdf_df['Price'].map('${:,.2f}'.format)
+            pdf_df['High Ref'] = pdf_df['High Ref'].map('${:,.2f}'.format)
+            pdf_df['Dip %'] = pdf_df['Dip %'].map('{:.1f}%'.format)
 
-        # Title and footer
-        plt.suptitle(
-            "MTG GLOBAL & STAPLE DIPS (TCGplayer Market Data)",
-            fontsize=26, fontweight='bold', color='#ffffff', y=0.985
-        )
-        fig.text(
-            0.5, 0.95, f"Report Generated: {datetime.now().strftime('%B %d, %Y')}",
-            ha='center', fontsize=14, color='#aaaaaa'
-        )
+            # Title and footer
+            plt.suptitle(
+                "MTG GLOBAL & STAPLE DIPS (TCGplayer Market Data)",
+                fontsize=26, fontweight='bold', color='#ffffff', y=1 - 0.30 / total_h
+            )
+            fig.text(
+                0.5, 1 - 0.65 / total_h, f"Report Generated: {datetime.now().strftime('%B %d, %Y')}",
+                ha='center', fontsize=14, color='#aaaaaa'
+            )
 
-        # Table positioning
-        t_bot = foot_h / total_h
-        t_height = (total_h - title_h - foot_h) / total_h
-        table = ax.table(
-            cellText=pdf_df.values,
-            colLabels=pdf_df.columns,
-            cellLoc='center',
-            loc='center',
-            bbox=[0, t_bot, 1, t_height]
-        )
+            # Table positioning
+            t_bot = footer_h / total_h
+            t_height = (total_h - header_h - footer_h) / total_h
+            table = ax.table(
+                cellText=pdf_df.values,
+                colLabels=pdf_df.columns,
+                cellLoc='center',
+                loc='center',
+                bbox=[0, t_bot, 1, t_height]
+            )
 
-        table.auto_set_font_size(False)
-        table.set_fontsize(11)
-        table.auto_set_column_width(col=list(range(len(pdf_df.columns))))
+            table.auto_set_font_size(False)
+            table.set_fontsize(11)
+            table.auto_set_column_width(col=list(range(len(pdf_df.columns))))
 
-        # Cell styling
-        for (r, c), cell in table.get_celld().items():
-            cell.set_edgecolor('#333333')
-            if r == 0:
-                cell.set_text_props(weight='bold', color='white')
-                cell.set_facecolor('#2e7d32')
-            else:
-                cell.set_text_props(color='#e0e0e0')
-                cell.set_facecolor('#262626' if r % 2 == 0 else '#1e1e1e')
-                if c == pdf_df.columns.get_loc('Dip %'):
-                    cell.set_text_props(weight='bold', color='#ff5252')
-            if c == pdf_df.columns.get_loc('Card Name'):
-                cell.set_text_props(ha='left')
+            # Cell styling
+            for (r, c), cell in table.get_celld().items():
+                cell.set_edgecolor('#333333')
+                if r == 0:
+                    cell.set_text_props(weight='bold', color='white')
+                    cell.set_facecolor('#2e7d32')
+                else:
+                    cell.set_text_props(color='#e0e0e0')
+                    cell.set_facecolor('#262626' if r % 2 == 0 else '#1e1e1e')
+                    if c == pdf_df.columns.get_loc('Dip %'):
+                        cell.set_text_props(weight='bold', color='#ff5252')
+                if c == pdf_df.columns.get_loc('Card Name'):
+                    cell.set_text_props(ha='left')
 
-        # Footer note
-        fig.text(
-            0.5, 0.01, "Data: MTGJSON, EDHREC, EDHTOP16", ha='center',
-            fontsize=10, color='#666666', style='italic'
-        )
+            # Footer note
+            fig.text(
+                0.5, 0.15 / total_h, "Data: MTGJSON, EDHREC, EDHTOP16", ha='center',
+                fontsize=10, color='#666666', style='italic'
+            )
 
-        # Save options – high‑resolution PNG and PDF with tight bounding box
-        save_kwargs = {
-            'bbox_inches': 'tight',
-            'pad_inches': 0.02,
-            'facecolor': '#1a1a1a',
-            'dpi': 300,
-        }
-        with PdfPages(pdf_f) as pdf:
-            pdf.savefig(fig, **save_kwargs)
-        plt.savefig(png_f, **save_kwargs)
-        plt.close(fig)
-        logger.info(f"Report saved: {png_f}")
+            # Save options – high‑resolution PNG and PDF with tight bounding box
+            save_kwargs = {
+                'bbox_inches': 'tight',
+                'pad_inches': 0.02,
+                'facecolor': '#1a1a1a',
+                'dpi': 300,
+            }
+            with PdfPages(pdf_f) as pdf:
+                pdf.savefig(fig, **save_kwargs)
+            plt.savefig(png_f, **save_kwargs)
+            plt.close(fig)
+            logger.info(f"Report saved: {png_f}")
 
     def _get_needed_cards(self):
         try:
@@ -236,8 +267,12 @@ class MTGDipDetector:
         decks = {}
         changes = load_yaml_data(path)
         for commander, change in changes.items():
+            short_name = commander.split(",")[0]
             for name in change.get("add", []):
-                decks.setdefault(name.split(" // ")[0].strip().lower(), []).append(commander.split(",")[0])
+                key = name.split(" // ")[0].strip().lower()
+                names = decks.setdefault(key, [])
+                if short_name not in names:
+                    names.append(short_name)
         return decks
 
     def get_market_dips(self):
@@ -246,7 +281,7 @@ class MTGDipDetector:
         price_watch = self._get_price_watch_cards()
         needed_decks = self._get_needed_decks()
         if needed:
-            logger.info(f"Watching {len(needed)} needed cards from the scanner with relaxed thresholds.")
+            logger.info(f"Watching {len(needed)} needed cards from the scanner.")
         if price_watch:
             logger.info(f"Watching {len(price_watch)} excluded high-price cards for future dips.")
 
@@ -269,16 +304,14 @@ class MTGDipDetector:
                 continue
             if c.get("setCode") not in self.illegal_sets:
                 n_to_p.setdefault(name, []).append({
-                    'uuid': uuid, 'name': c.get("name"), 'set': c.get("setCode")
+                    'uuid': uuid, 'name': c.get("name"), 'set': c.get("setCode"),
+                    'tcg_pid': (c.get("identifiers") or {}).get("tcgplayerProductId") or "",
                 })
 
         results = []
         for name, printings in tqdm(n_to_p.items(), desc="Analyzing Global Dips"):
             is_needed = name.split(" // ")[0] in needed
             is_price_watch = name.split(" // ")[0] in price_watch
-            is_tracked = is_needed or is_price_watch
-            min_dip = min(self.min_dip, 15.0) if is_tracked else self.min_dip
-            min_drop = min(self.min_drop, 0.25) if is_tracked else self.min_drop
             proc = []
             for p in printings:
                 try:
@@ -293,7 +326,7 @@ class MTGDipDetector:
                     if high > med * 1.8: high = med * 1.15
                     if curr < 1.00 and high > 5.00: continue
                     if curr < 5.00 and high > 25.00: continue
-                    if high < (0.5 if is_tracked else self.min_historical_high): continue
+                    if high < self.min_historical_high: continue
 
                     rel = rel_dates.get(p['set'], "2000-01-01")
                     stable = (now_dt - datetime.strptime(rel, "%Y-%m-%d")).days >= self.min_set_age
@@ -322,18 +355,23 @@ class MTGDipDetector:
                 analysis, h_ref, r_set = None, 0, ""
 
                 if not p['stable']:
-                    if p['curr'] <= st_ref['high'] * (1 - min_dip / 100):
+                    if p['curr'] <= st_ref['high'] * (1 - self.min_dip / 100):
                         analysis, h_ref, r_set = "Reprint", st_ref['high'], st_ref['set']
-                elif p['curr'] <= p['high'] * (1 - min_dip / 100):
+                elif p['curr'] <= p['high'] * (1 - self.min_dip / 100):
                     analysis, h_ref, r_set = "Market Drop", p['high'], p['set']
 
-                if analysis and (h_ref - p['curr']) >= min_drop:
+                drop_amount = h_ref - p['curr']
+                is_real_drop = bool(analysis) and drop_amount >= self.min_drop
+                if is_real_drop:
                     src = "NEEDED" if is_needed else ("PRICE_WATCH" if is_price_watch else (
                         "edhtop16" if name in t16 else ("edhrec" if name in rec else "Global"))
                     )
+                    base_name = name.split(" // ")[0]
                     results.append({
-                        "Card Name": p['name'], "Set": p['set'], "Analysis": analysis,
-                        "Source": src, "For Deck": ", ".join(needed_decks.get(name.split(" // ")[0], [])),
+                        "Card Name": p['name'], "Set": p['set'], "TCG PID": p['tcg_pid'],
+                        "Analysis": analysis,
+                        "Source": src,
+                        "For Deck": ", ".join(needed_decks.get(base_name, [])) if is_needed else "",
                         "Price": p['curr'], "High Ref": h_ref,
                         "Ref Set": "" if r_set == p['set'] else r_set,
                         "Dip %": round(((h_ref - p['curr']) / h_ref * 100), 2)
@@ -341,7 +379,6 @@ class MTGDipDetector:
 
         df = pd.DataFrame(results)
         if df.empty: return logger.info("No dips found.")
-        df['Analysis'] = df['Analysis'].replace('Dip', '')
         df = df.sort_values("Dip %", ascending=False).drop_duplicates(subset=['Card Name', 'Analysis'])
 
         print(f"\n[REPORT] MTG Global & Staple Dips:\n{df.to_string(index=False)}")
