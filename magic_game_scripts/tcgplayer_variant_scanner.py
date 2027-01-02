@@ -997,7 +997,13 @@ def main(argv=None):
             scanner.import_decklist([f"1 {name}" for name in scanner.needed_cards], source="deck_changes")
         scanner.load_needed_decks()
         if not args.all_decks:
-            scanner.only_names = set(scanner.needed_decks)
+            # Default: scan cards needed by deck changes plus anything actively tracked on the buy list.
+            tracked_buy_list = {
+                t["name"].lower()
+                for t in scanner.targets
+                if not t.get("skip_card") and not t.get("owned_enough")
+            }
+            scanner.only_names = set(scanner.needed_decks) | tracked_buy_list
         # Cards already in a Moxfield deck are only targets when explicitly requested.
         scanner.import_moxfield_decks(add_targets=args.all_decks)
     if args.card:

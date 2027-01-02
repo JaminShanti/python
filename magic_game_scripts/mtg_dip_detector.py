@@ -246,9 +246,16 @@ class MTGDipDetector:
         return names
 
     def _get_price_watch_cards(self):
-        """Excluded cards without replacements are watched for future price dips."""
+        """Return cards intentionally deferred for future price dips."""
         names = set()
-        for line in load_card_data(self.card_data_file)["excluded_cards"]:
+        card_data = load_card_data(self.card_data_file)
+        for line in card_data["too_expensive_cards"]:
+            old_name = line.split("->", 1)[0].split("#", 1)[0].strip()
+            if old_name:
+                names.add(old_name.split(" // ")[0].strip().lower())
+
+        # Preserve the legacy price-watch syntax while users migrate their data.
+        for line in card_data["excluded_cards"]:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue

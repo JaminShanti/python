@@ -42,6 +42,22 @@ def test_needed_cards_excludes_owned_enough_from_shared_targets(monkeypatch, tmp
     assert detector._get_price_watch_cards() == {"bitterblossom", "scheming symmetry"}
 
 
+def test_too_expensive_cards_are_price_watched_but_plain_exclusions_are_not(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(module.os, "makedirs", lambda *args, **kwargs: None)
+    detector = module.MTGDipDetector()
+    card_data_path = tmp_path / "card_data.yaml"
+    card_data_path.write_text(
+        "too_expensive_cards:\n- Gaea's Cradle\n- 'Old Card -> Replacement Card'\n"
+        "excluded_cards:\n- Sol Ring\n",
+        encoding="utf-8",
+    )
+    detector.card_data_file = str(card_data_path)
+
+    assert detector._get_price_watch_cards() == {"gaea's cradle", "old card"}
+
+
 def test_report_requires_real_drop_and_only_marks_needed_cards(monkeypatch, tmp_path):
     now = datetime.now()
     today = now.strftime("%Y-%m-%d")

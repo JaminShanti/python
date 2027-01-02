@@ -53,8 +53,9 @@ eligible spells are available to fill a 100-card deck without exceeding the
 land target, the scanner warns and leaves the deck incomplete. Older deck caches
 are refreshed to correct previously misparsed card names, so the first run after
 upgrading may take longer. Add excluded card names, one per line, to
-`excluded_cards` in `mtg_scanner_cache\card_data.yaml`; `old name -> replacement` entries
-specify substitutions; keep it for cards that are too expensive to buy. Brackets follow the
+`excluded_cards` in `mtg_scanner_cache\card_data.yaml`. Put cards you like but
+currently cannot afford in `too_expensive_cards`; both lists are excluded from
+recommendations. `old name -> replacement` entries specify substitutions. Brackets follow the
 December 14, 2026 Commander update. The scanner enforces the Game Changer cap
 (none in Brackets 1-2, 3 in Bracket 3, 6 in Bracket 4, unlimited in Bracket 5),
 no Permanent Fast Mana in Bracket 3 and at most 3 in Bracket 4. Ties in
@@ -68,15 +69,18 @@ definite two-card combo, then refills the slots; if the service is unreachable
 the check is skipped. It does not filter extra turns or land denial; the
 deck-changes report checks those.
 Cards listed under `avoid_below_bracket_4` in `commander_rules.yaml` (for
-example Walking Ballista) are skipped in Brackets 1-3 only. Tutors are also
+example Walking Ballista) are skipped in Brackets 1-3 only. Cards listed under
+`avoid_below_bracket_5` are skipped in Brackets 1-4. Tutors are also
 limited in Brackets 1-3 (`max_tutors_below_bracket_4`, default 3) using
-Scryfall `otag:tutor` plus an oracle-text fallback.
+Scryfall `otag:tutor` plus an oracle-text fallback; land-search tutors (e.g.
+Expedition Map, Path to Exile) are exempt from that cap.
 All scanner settings, interaction rules, and bracket rules live in the checked-in
 `mtg_scanner_tool.sample.yaml` beside `mtg_scanner_tool.py`; no config defaults
 are hardcoded in the script. Your copy in
 `mtg_scanner_cache\mtg_scanner_config.yaml` holds `commander_urls` plus those
 sections. Local card overrides (Game Changer additions/removals, banned cards,
-`avoid_below_bracket_4`, `max_tutors_below_bracket_4`, and the Permanent Fast
+`avoid_below_bracket_4`, `avoid_below_bracket_5`,
+`max_tutors_below_bracket_4`, and the Permanent Fast
 Mana list) stay in `mtg_scanner_cache\commander_rules.yaml`.
 Game Changers are marked `*` in Brackets 3-4.
 `mtg_scanner_cache\commander_rules.yaml` layers Game Changer additions and
@@ -173,9 +177,9 @@ Every reported card must be a real drop (at least 25% and $1.00 off its high).
 Cards in `needed_cards` in `mtg_scanner_cache\card_data.yaml` (the recommended
 cards missing from your Moxfield decks) get a `NEEDED` source; the report's
 `For Deck` column names the decks that want each one, using `deck_changes.yaml`.
-Cards listed as `old card -> replacement` in `excluded_cards` in
-`mtg_scanner_cache\card_data.yaml` are shown as `PRICE_WATCH`. Add `# price watch`
-to a standalone excluded card to track it too; plain standalone exclusions are
+Cards listed in `too_expensive_cards` are shown as `PRICE_WATCH`. Legacy
+`old card -> replacement` entries in `excluded_cards`, and standalone entries
+marked `# price watch`, are also supported; other standalone exclusions are
 ignored by price tracking.
 It stores data in `mtg_cache` and writes reports and TCGplayer mass-entry lists to
 `mtg_dip_output`, both relative to this directory regardless of the current

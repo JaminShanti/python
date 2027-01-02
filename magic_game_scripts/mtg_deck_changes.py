@@ -41,6 +41,7 @@ LEGACY_DATA_PATHS = {
 def _default_data():
     return {
         "keep_cards": {"all": [], "decks": {}},
+        "too_expensive_cards": [],
         "excluded_cards": [],
         "needed_cards": [],
         "purchase_targets": [],
@@ -117,8 +118,11 @@ def _normalize_data(data):
                 for deck, names in (keep.get("decks") or {}).items()
             },
         }
-    normalized["excluded_cards"] = [str(line).strip() for line in _as_list(data.get("excluded_cards"))
-                                    if str(line).strip()]
+    for field in ("too_expensive_cards", "excluded_cards"):
+        normalized[field] = [
+            str(line).strip() for line in _as_list(data.get(field))
+            if str(line).strip()
+        ]
     normalized["needed_cards"] = _normalize_needed_cards(data.get("needed_cards"))
     normalized["purchase_targets"] = _merge_targets([data.get("purchase_targets")])
     owned_enough = {

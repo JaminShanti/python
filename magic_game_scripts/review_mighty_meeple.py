@@ -1,12 +1,9 @@
-import json, yaml, logging, re, sys
+import json, yaml, logging, re, sys, time
 from datetime import datetime, timedelta
 from collections import defaultdict
 from pathlib import Path
 
-try:
-    from playwright.sync_api import sync_playwright
-except ImportError:
-    sync_playwright = None
+import requests
 
 if __package__:
     from .mtg_deck_changes import (
@@ -29,9 +26,10 @@ class MTGMightyMeepleScanner:
         self.cfg_path = self.cdir / cfg
         self.card_data_path = Path(card_data_path or purchase_targets_path or CARD_DATA_PATH)
         self.cache_path = self.cdir / "meeple_inventory_cache.json"
+        self.product_cache_path = self.cdir / "meeple_product_cache.json"
         self.state_path = self.cdir / "meeple_eval_state.json"
 
-        self.base_url = "https://mightymeeple.com/products.json"
+        self.base_url = "https://mightymeeple.com"
 
         self.config = self._load_config()
         self.targets = load_purchase_targets(self.card_data_path)
@@ -85,19 +83,25 @@ class MTGMightyMeepleScanner:
         else:
             return json.loads(path.read_text()) if path.exists() else default
 
-    def _fetch_products_page(self, page, page_num, limit=250):
-        """Fetch one products.json page via Playwright browser navigation."""
-        url = f"{self.base_url}?limit={limit}&page={page_num}"
-        res = page.goto(url, wait_until="load", timeout=30000)
-        if res is None or not res.ok:
-            status = res.status if res else "no response"
-            body = ""
-            try:
-                body = (res.text() if res else "")[:200]
-            except Exception:
-                pass
-            raise RuntimeError(f"HTTP {status} on page {page_num}: {body}")
-        return res.json()
+    def _get_json(self, session, path, params=None, label="request"):
+        """GET JSON with browser-like headers and polite rate-limit backoff."""
+        url = f"{self.base_url}{path}"
+        for attempt in range(3):
+            res = session.get(url, params=params, timeout=30)
+            if res.ok:
+                return res.json()
+            status = res.status_code
+            body = res.text[:160]
+            if status in (403, 429) and attempt < 2:
+                retry_after = res.headers.get("Retry-After", "")
+                try:
+                    delay = min(max(float(retry_after), 2.0), 30.0)
+                except ValueError:
+                    delay = 2.0 * (attempt + 1)
+                logger.warning(f"HTTP {status} on {label}; retrying in {delay:.0f}s...")
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f"HTTP {status} on {label}: {body}")
 
     # Lowered default max to $50.00
     def import_decklist(self, filepath, default_max=50.0, source_label=None):
@@ -139,76 +143,115 @@ class MTGMightyMeepleScanner:
             save_purchase_targets(self.targets, self.card_data_path)
             print(f"\n[+] Imported {added} new cards from '{label}'! (Default max price: ${default_max:.2f})")
 
-    def fetch_inventory(self, force=False):
-        valid = self.cache_path.exists() and not force and \
-                (datetime.now() - datetime.fromtimestamp(self.cache_path.stat().st_mtime)) \
-                < timedelta(hours=self.config.get("cache_ttl_hours", 12))
+    def fetch_inventory(self, force=False, names=None):
+        """Look up active targets via Shopify predictive search + product JS endpoints.
 
-        cache = self._io(self.cache_path, default={"scanned_pages": [], "inventory": []}) if valid else {}
-        pages = set(cache.get("scanned_pages", cache.get("pages", [])))
-        inv = cache.get("inventory", cache.get("inv", []))
-        page_num = 1
-        rate_limited_msg = None
+        products.json is capped at 25,000 products (100 pages of 250) and throttles
+        with HTTP 429, so bulk pagination misses most of the catalog. Targeted
+        search covers the full catalog with far fewer requests.
+        """
+        wanted = {
+            str(n).strip().lower()
+            for n in (names if names is not None else
+                      (self.only_names if self.only_names is not None else
+                       [t["name"] for t in self.targets
+                        if not t.get("skip_card") and not t.get("owned_enough")]))
+            if str(n).strip()
+        }
+        if not wanted:
+            return []
 
-        if sync_playwright is None:
-            raise RuntimeError(
-                "Playwright is required. Install it with: pip install playwright && playwright install"
-            )
+        ttl = timedelta(hours=self.config.get("cache_ttl_hours", 12))
+        cache_fresh = (self.cache_path.exists() and not force and
+                       datetime.now() - datetime.fromtimestamp(self.cache_path.stat().st_mtime) < ttl)
+        cache = self._io(self.cache_path, default={}) if cache_fresh else {}
+        scanned = set(cache.get("scanned_targets", []))
+        # Drop legacy products.json inventory when switching to targeted lookups.
+        inv = list(cache.get("inventory", cache.get("inv", []))) if "scanned_targets" in cache else []
+        product_cache = self._io(self.product_cache_path, default={})
+        missing = sorted(wanted - scanned) if cache_fresh else sorted(wanted)
 
-        logger.info("Starting/Resuming inventory harvest...")
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
-            page = context.new_page()
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": f"{self.base_url}/",
+        })
+
+        logger.info(f"Looking up {len(missing)} target card(s) on Mighty Meeple...")
+        for name in missing:
             try:
-                while True:
-                    if page_num in pages:
-                        page_num += 1
+                data = self._get_json(
+                    session, "/search/suggest.json",
+                    {"q": name, "resources[type]": "product", "resources[limit]": 20},
+                    label=f"search '{name}'",
+                )
+                time.sleep(0.25)
+                products = data.get("resources", {}).get("results", {}).get("products", [])
+                for prod in products:
+                    title = prod.get("title", "")
+                    if self._base_card_name(title) != name:
                         continue
-                    try:
-                        payload = self._fetch_products_page(page, page_num=page_num, limit=250)
-                        prods = payload.get("products", [])
-                        if not prods:
-                            logger.info(f"Reached end of inventory at page {page_num}.")
-                            break
+                    handle = prod.get("handle")
+                    if not handle:
+                        continue
+                    pinfo = product_cache.get(handle)
+                    if (not pinfo or force or
+                            datetime.now().timestamp() - pinfo.get("saved_at", 0)
+                            > ttl.total_seconds()):
+                        pdata = self._get_json(
+                            session, f"/products/{handle}.js", label=f"product '{handle}'",
+                        )
+                        variants = []
+                        for v in pdata.get("variants", []):
+                            raw_price = v.get("price", 0)
+                            # Shopify's product .js endpoint returns integer cents.
+                            price = float(raw_price) / 100.0 if isinstance(raw_price, int) else float(raw_price)
+                            variants.append({
+                                "id": v.get("id"), "title": v.get("title", ""),
+                                "price": price, "available": bool(v.get("available")),
+                            })
+                        pinfo = {
+                            "saved_at": datetime.now().timestamp(),
+                            "title": pdata.get("title", title),
+                            "variants": variants,
+                        }
+                        product_cache[handle] = pinfo
+                        time.sleep(0.25)
+                    for v in pinfo["variants"]:
+                        if not v["available"]:
+                            continue
+                        inv.append({
+                            "name": pinfo["title"], "condition": v["title"],
+                            "price": v["price"], "variant_id": v["id"],
+                        })
+                scanned.add(name)
+                self._io(self.product_cache_path, write_data=product_cache)
+                self._io(self.cache_path, write_data={
+                    "scanned_targets": sorted(scanned), "inventory": inv,
+                })
+            except KeyboardInterrupt:
+                logger.info("Harvest interrupted.")
+                break
+            except Exception as e:
+                logger.error(f"Error looking up '{name}': {e}")
+                break
 
-                        inv.extend([
-                            {"name": p_item.get("title", ""), "condition": v.get("title", ""),
-                             "price": float(v.get("price", 0)), "variant_id": v.get("id")}
-                            for p_item in prods for v in p_item.get("variants", []) if v.get("available")
-                        ])
-
-                        pages.add(page_num)
-                        self._io(self.cache_path, write_data={"scanned_pages": list(pages), "inventory": inv})
-                        if page_num % 5 == 0:
-                            logger.info(f"Page {page_num} cached ({len(prods)} products).")
-                        page_num += 1
-                    except KeyboardInterrupt:
-                        logger.info("Harvest interrupted.")
-                        break
-                    except Exception as e:
-                        msg = str(e)
-                        if "HTTP 429" in msg:
-                            rate_limited_msg = msg
-                            logger.warning(rate_limited_msg)
-                        elif "exceeds the 25000 limit" in msg:
-                            logger.info(f"Reached Shopify products.json API limit at page {page_num}; stopping pagination.")
-                        else:
-                            logger.error(f"Error on page {page_num}: {e}")
-                        break
-            finally:
-                context.close()
-                browser.close()
-
-        if not inv and not valid and self.cache_path.exists():
+        by_id = {item["variant_id"]: item for item in inv if item.get("variant_id") is not None}
+        inv = list(by_id.values())
+        if not inv and self.cache_path.exists():
             stale = self._io(self.cache_path, default={})
             stale_inv = stale.get("inventory", stale.get("inv", []))
             if stale_inv:
                 mtime = datetime.fromtimestamp(self.cache_path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
                 logger.info(f"Using cached inventory from {mtime} ({len(stale_inv)} items).")
                 return stale_inv
-        if not inv and rate_limited_msg:
-            logger.warning(rate_limited_msg)
+        logger.info(f"Inventory ready ({len(inv)} available variants across {len(scanned)} target names).")
         return inv
 
     def evaluate_targets(self, inv):
@@ -219,6 +262,7 @@ class MTGMightyMeepleScanner:
         cart = state.get("cart_variants", state.get("cart", []))
 
         hits = defaultdict(list)
+        self.had_matches = False
         for item in inv:
             # Capture the full name for term exclusions, isolate base name for matching
             c_name_full = item["name"].lower()
@@ -240,6 +284,7 @@ class MTGMightyMeepleScanner:
                     hits[t["name"]].append((item, t))
 
         if not hits: return cart
+        self.had_matches = True
         print(f"\nFound matches for {len(hits)} target cards.")
         save_cfg, finished = False, True
 
@@ -325,7 +370,10 @@ class MTGMightyMeepleScanner:
             return
 
         cart = self.evaluate_targets(self.fetch_inventory(force))
-        if not cart: return print("\nNo targets matched or all skipped.")
+        if not cart:
+            if getattr(self, "had_matches", False):
+                return print("\nNo items added to cart (all matches skipped).")
+            return print("\nNo targets matched or all skipped.")
 
         print("\n" + "=" * 60 + f"\nAUTOMATED CART PERMALINKS ({len(cart)} items)\n" + "=" * 60)
         for i, chunk in enumerate([cart[i:i + 40] for i in range(0, len(cart), 40)], 1):
@@ -345,7 +393,13 @@ if __name__ == "__main__":
             )
         scanner.load_needed_decks()
         if "--all-decks" not in sys.argv:
-            scanner.only_names = set(scanner.needed_decks)
+            # Default: scan cards needed by deck changes plus anything actively tracked on the buy list.
+            tracked_buy_list = {
+                t["name"].lower()
+                for t in scanner.targets
+                if not t.get("skip_card") and not t.get("owned_enough")
+            }
+            scanner.only_names = set(scanner.needed_decks) | tracked_buy_list
         # Cards already in a Moxfield deck are only targets when explicitly requested.
         scanner.import_moxfield_decks(add_targets="--all-decks" in sys.argv)
     scanner.run()

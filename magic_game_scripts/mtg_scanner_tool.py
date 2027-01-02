@@ -124,7 +124,8 @@ def load_commander_rules(cache_dir, filename="commander_rules.yaml"):
     """Load local overrides for Game Changers, legality and fast mana."""
     rules = {
         "gc_add": set(), "gc_remove": set(), "unbanned": set(),
-        "banned": set(), "avoid_below_4": set(), "permanent_fast_mana": set(),
+        "banned": set(), "avoid_below_4": set(), "avoid_below_5": set(),
+        "permanent_fast_mana": set(),
         "max_tutors_below_bracket_4": int(_BRACKET_DEFAULTS["max_tutors_below_bracket_4"]),
     }
 
@@ -146,6 +147,7 @@ def load_commander_rules(cache_dir, filename="commander_rules.yaml"):
         rules["unbanned"] = names(data.get("unbanned"))
         rules["banned"] = names(data.get("banned"))
         rules["avoid_below_4"] = names(data.get("avoid_below_bracket_4"))
+        rules["avoid_below_5"] = names(data.get("avoid_below_bracket_5"))
         rules["permanent_fast_mana"] = names(data.get("permanent_fast_mana"))
         if data.get("max_tutors_below_bracket_4") is not None:
             rules["max_tutors_below_bracket_4"] = int(data["max_tutors_below_bracket_4"])
@@ -372,6 +374,10 @@ _REMINDER_RE = _PATTERNS["reminder"]
 _FREE_ALT_RE = _PATTERNS["free_alt"]
 _ONE_SIDED_RE = _PATTERNS["one_sided"]
 _TUTOR_ORACLE_RE = re.compile("|".join(TUTOR_ORACLE_PATTERNS)) if TUTOR_ORACLE_PATTERNS else re.compile(r"$^")
+_LAND_TUTOR_RE = re.compile(
+    r"search\b[^.]*\b(?:basic land|land|plains|island|swamp|mountain|forest|gate|desert|locus) cards?\b",
+    re.I,
+)
 
 
 def _extract_meta(card):
@@ -566,6 +572,14 @@ class InteractionClassifier:
             return False
         return bool(_TUTOR_ORACLE_RE.search(text))
 
+    def is_land_tutor(self, card_name):
+        """Return True when the card's tutor/search effect finds lands."""
+        meta = self.get_meta(card_name) or {}
+        text = (meta.get("oracle_text") or "").lower()
+        if not text:
+            return False
+        return bool(_LAND_TUTOR_RE.search(text))
+
     def analyze_cards(self, card_names):
         """Return the 5-category interaction report dictionary for ``card_names``."""
         self.prefetch(card_names)
@@ -714,7 +728,8 @@ class MTGDeckScanner:
 
     def _load_exclusions(self):
         exclusions = {}
-        for line in load_card_data(self.card_data_file)["excluded_cards"]:
+        card_data = load_card_data(self.card_data_file)
+        for line in card_data["too_expensive_cards"] + card_data["excluded_cards"]:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -746,12 +761,25 @@ class MTGDeckScanner:
         except Exception:
             return False
 
+    def _is_land_tutor(self, name):
+        """Land-search tutors are exempt from the low-bracket tutor cap."""
+        classifier = getattr(self, "interaction_classifier", None)
+        if classifier is None or not hasattr(classifier, "is_land_tutor"):
+            return False
+        try:
+            return bool(classifier.is_land_tutor(name))
+        except Exception:
+            return False
+
+    def _counts_toward_tutor_cap(self, name):
+        return self._is_tutor(name) and not self._is_land_tutor(name)
+
     def _count_tutors_in_decklist(self, deck_list):
         return sum(
             int(entry.split(" ", 1)[0])
             for entries in (deck_list or {}).values()
             for entry in entries
-            if self._is_tutor(entry.split(" ", 1)[1].rstrip(" *"))
+            if self._counts_toward_tutor_cap(entry.split(" ", 1)[1].rstrip(" *"))
         )
 
     def _max_tutors_for_bracket(self, bracket):
@@ -783,11 +811,19 @@ class MTGDeckScanner:
             return False
 
         if str(bracket) in ("1", "2", "3") and (
-            card.lower() in self.rules["avoid_below_4"]
-            or real_name.lower() in self.rules["avoid_below_4"]
+            card.lower() in self.rules.get("avoid_below_4", set())
+            or real_name.lower() in self.rules.get("avoid_below_4", set())
         ):
             if verbose:
-                print(f"   -> Bracket {bracket} avoids infinite-combo piece. Excluded '{card}'.")
+                print(f"   -> Bracket {bracket} avoids combo piece (below bracket 4). Excluded '{card}'.")
+            return False
+
+        if str(bracket) in ("1", "2", "3", "4") and (
+            card.lower() in self.rules.get("avoid_below_5", set())
+            or real_name.lower() in self.rules.get("avoid_below_5", set())
+        ):
+            if verbose:
+                print(f"   -> Bracket {bracket} avoids combo piece (below bracket 5). Excluded '{card}'.")
             return False
 
         if is_gc and gc_count >= max_gc:
@@ -809,10 +845,10 @@ class MTGDeckScanner:
 
         max_tutors_allowed = self._max_tutors_for_bracket(bracket) if max_tutors is None else max_tutors
         is_land = "land" in ((scry_data[1] or "").lower())
-        if max_tutors_allowed is not None and not is_land and self._is_tutor(real_name):
+        if max_tutors_allowed is not None and not is_land and self._counts_toward_tutor_cap(real_name):
             current_tutors = self._count_tutors_in_decklist(self._current_deck_list) if tutor_count is None else tutor_count
             if self._current_deck_list is None and tutor_count is None:
-                current_tutors = sum(1 for c in self._selected_pool if self._is_tutor(c))
+                current_tutors = sum(1 for c in self._selected_pool if self._counts_toward_tutor_cap(c))
             if current_tutors >= max_tutors_allowed:
                 if verbose:
                     print(f"   -> Bracket {bracket} tutor cap reached ({max_tutors_allowed}). Excluded '{card}'.")

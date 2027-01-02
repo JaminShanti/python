@@ -40,6 +40,20 @@ def test_load_exclusions_from_shared_card_data(monkeypatch, tmp_path):
     }
 
 
+def test_loads_too_expensive_cards_as_exclusions(monkeypatch, tmp_path):
+    monkeypatch.setattr(module.MTGDeckScanner, "_fetch_game_changers", lambda self: set())
+    scanner = module.MTGDeckScanner(cache_dir=str(tmp_path))
+    card_data = Path(scanner.cache_dir) / "card_data.yaml"
+    card_data.write_text(
+        "too_expensive_cards:\n- Gaea's Cradle\nexcluded_cards:\n- Sol Ring\n",
+        encoding="utf-8",
+    )
+
+    assert scanner._load_exclusions() == {
+        "gaea's cradle": None, "sol ring": None
+    }
+
+
 def test_ranked_cards_prefers_permanents_on_ties(monkeypatch, tmp_path):
     from collections import Counter
     monkeypatch.setattr(module.MTGDeckScanner, "_fetch_game_changers", lambda self: set())
@@ -552,7 +566,7 @@ def _make_bare_scanner(tmp_path, interaction_map, min_interaction=12):
     )
     scanner.ui_noise = list(scanner.type_hierarchy)
     scanner.excluded_cards = {}
-    scanner.rules = {"avoid_below_4": set(), "banned": set(), "unbanned": set()}
+    scanner.rules = {"avoid_below_4": set(), "avoid_below_5": set(), "banned": set(), "unbanned": set()}
     scanner.min_percentage = 0.2
     scanner.min_interaction = min_interaction
     scanner.debug = False

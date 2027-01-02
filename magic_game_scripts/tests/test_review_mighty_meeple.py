@@ -4,6 +4,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 import magic_game_scripts.mtg_deck_changes as deck_changes
 from magic_game_scripts.review_mighty_meeple import MTGMightyMeepleScanner
@@ -13,6 +14,11 @@ def make_scanner(tmp_path, targets):
     card_data = tmp_path / "card_data.yaml"
     deck_changes.save_card_data({"purchase_targets": targets}, card_data)
     return MTGMightyMeepleScanner(cache_dir=str(tmp_path / "meeple_cache"), card_data_path=card_data)
+
+
+@pytest.fixture(autouse=True)
+def no_retry_sleep(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _: None)
 
 
 @pytest.mark.parametrize(
@@ -121,8 +127,8 @@ def test_import_decklist_from_list_uses_source_label(tmp_path, capsys):
     }
 
 
-def test_fetch_inventory_falls_back_quietly_to_stale_cache_on_429(tmp_path, monkeypatch, caplog):
-    scanner = make_scanner(tmp_path, [])
+def test_fetch_inventory_falls_back_to_stale_cache_on_429(tmp_path, monkeypatch, caplog):
+    scanner = make_scanner(tmp_path, [{"name": "Sol Ring", "max_price": 5.0}])
     stale_item = {
         "name": "Sol Ring [Commander Masters]",
         "condition": "Lightly Played",
@@ -138,48 +144,49 @@ def test_fetch_inventory_falls_back_quietly_to_stale_cache_on_429(tmp_path, monk
 
     def fake_get(*args, **kwargs):
         return SimpleNamespace(
+            ok=False,
             status_code=429,
             headers={"Retry-After": "30"},
             text="local_rate_limited",
         )
 
-    monkeypatch.setattr(scanner.session, "get", fake_get)
+    monkeypatch.setattr(requests.Session, "get", fake_get)
 
     with caplog.at_level("INFO"):
         inv = scanner.fetch_inventory()
 
     assert inv == [stale_item]
-    assert not [r for r in caplog.records if r.levelname == "WARNING"]
     assert "Using cached inventory from" in caplog.text
 
 
 def test_fetch_inventory_warns_on_429_without_cache(tmp_path, monkeypatch, caplog):
-    scanner = make_scanner(tmp_path, [])
+    scanner = make_scanner(tmp_path, [{"name": "Sol Ring", "max_price": 5.0}])
 
     def fake_get(*args, **kwargs):
         return SimpleNamespace(
+            ok=False,
             status_code=429,
             headers={"Retry-After": "30"},
             text="local_rate_limited",
         )
 
-    monkeypatch.setattr(scanner.session, "get", fake_get)
+    monkeypatch.setattr(requests.Session, "get", fake_get)
 
     inv = scanner.fetch_inventory()
 
     assert inv == []
     assert "HTTP 429" in caplog.text
-    assert "Retry-After: 30s" in caplog.text
+    assert "retrying in 30s" in caplog.text
     assert "local_rate_limited" in caplog.text
 
 
 def test_fetch_inventory_logs_http_error_without_cache(tmp_path, monkeypatch, caplog):
-    scanner = make_scanner(tmp_path, [])
+    scanner = make_scanner(tmp_path, [{"name": "Sol Ring", "max_price": 5.0}])
 
     def fake_get(*args, **kwargs):
-        return SimpleNamespace(status_code=503, headers={}, text="service unavailable")
+        return SimpleNamespace(ok=False, status_code=503, headers={}, text="service unavailable")
 
-    monkeypatch.setattr(scanner.session, "get", fake_get)
+    monkeypatch.setattr(requests.Session, "get", fake_get)
 
     inv = scanner.fetch_inventory()
 
