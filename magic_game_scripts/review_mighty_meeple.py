@@ -38,6 +38,7 @@ class MTGMightyMeepleScanner:
         self.deck_printings = defaultdict(list)
         self.needed_decks = defaultdict(list)
         self.only_names = None
+        self.cheapest = False
 
     def import_moxfield_decks(self, add_targets=True):
         decks_dir = Path(__file__).parent / "moxfield_cache" / "decks"
@@ -283,6 +284,15 @@ class MTGMightyMeepleScanner:
                             any(term.lower() in c_name_full for term in t["excluded_terms"])): continue
                     hits[t["name"]].append((item, t))
 
+        if self.cheapest:
+            self.had_matches = bool(hits)
+            cart = []
+            for t_name, matches in hits.items():
+                item = min(matches, key=lambda x: x[0]["price"])[0]
+                cart.append(str(item["variant_id"]))
+                print(f"[+] {t_name}: {item['name']} ({item['condition']}) - ${item['price']:.2f}")
+            return cart
+
         if not hits: return cart
         self.had_matches = True
         print(f"\nFound matches for {len(hits)} target cards.")
@@ -383,6 +393,7 @@ class MTGMightyMeepleScanner:
 
 if __name__ == "__main__":
     scanner = MTGMightyMeepleScanner()
+    scanner.cheapest = "--cheapest" in sys.argv
     if len(sys.argv) > 1 and sys.argv[1].endswith('.txt'):
         scanner.import_decklist(sys.argv[1])
     else:

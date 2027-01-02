@@ -112,6 +112,18 @@ def test_evaluate_targets_matches_variant_and_dfc_titles(tmp_path, monkeypatch):
     assert cart == ["101", "103"]
 
 
+def test_evaluate_targets_cheapest_adds_lowest_priced_match_without_prompting(tmp_path, monkeypatch):
+    scanner = make_scanner(tmp_path, [{"name": "Sol Ring", "max_price": 10.0}])
+    scanner.cheapest = True
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("cheapest mode should not prompt"))
+    inventory = [
+        {"name": "Sol Ring [Commander Masters]", "condition": "Near Mint", "price": 4.0, "variant_id": 1},
+        {"name": "Sol Ring [Set]", "condition": "Lightly Played", "price": 2.5, "variant_id": 2},
+    ]
+
+    assert scanner.evaluate_targets(inventory) == ["2"]
+
+
 def test_import_decklist_from_list_uses_source_label(tmp_path, capsys):
     scanner = make_scanner(tmp_path, [])
 

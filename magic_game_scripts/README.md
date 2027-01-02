@@ -200,7 +200,10 @@ Replace the example with a text decklist path. Run without an argument to shop
 for the cards in `needed_cards` in `mtg_scanner_cache\card_data.yaml` only; the review shows
 which decks need each card, and your Moxfield printings are listed for
 comparison. Add `--all-decks` to also target every card in your cached Moxfield
-decks. Purchase targets shared with TCGplayer are stored in
+decks. Add `--cheapest` to skip the interactive review and add the lowest-priced
+matching listing for each target to the cart automatically; this mode does not
+read or update the saved review progress in `meeple_cache`.
+Purchase targets shared with TCGplayer are stored in
 `mtg_scanner_cache\purchase_targets.yaml`; imported names are added there with a
 default maximum price. Existing target entries in the Meeple and TCGplayer
 configs are migrated to that file on first run. The interactive review produces
